@@ -52,4 +52,7 @@ adb logcat --pid=$(adb shell pidof com.folettary.statcastcompare)   # app logs /
 - **Version bumps:** each release raises `versionCode`/`versionName` in `app/build.gradle` (for example `470` / `'470.0.0'`). It also updates the `versionBadge` text in `buildUi()` (`"v470"`), which must stay in sync with the Gradle version.
 - **Change comments:** comments are tagged with the version that introduced the change, for example `// v465: …`, and explain *why*. Follow this when changing behavior.
 - **Navigating the file:** it's too large to read whole. Use grep (for example `grep -n "void render"`) and read the relevant ranges.
-- **Git hygiene:** there's no `.gitignore`, so `build/`, `.gradle/`, `local.properties` and `.idea/` caches can end up staged. The `statcast-vNN-phone-fix.zip` files in the root are old manual backups, now replaced by git history.
+- **Git hygiene:** `.gitignore` covers `build/`, `.gradle/`, `local.properties` and the per-user `.idea/` files. The old `statcast-vNN-phone-fix.zip` backups were removed in v471; git history replaces them.
+- **Default season:** use `latestSeason()`, not `Calendar.YEAR`. The calendar year only counts once its regular season has started (dates come from MLB's `/seasons` endpoint).
+- **Season stats cache:** completed seasons are cached forever in `cacheDir/<SEASON_STATS_DIR>`. Bump `SEASON_STATS_DIR` whenever the stat math or what gets cached changes, or old values stay on devices.
+- **Boxed doubles:** `cond ? someDouble : someNullableDouble` unboxes and throws on null. Cast the primitive branch to `(Double)`. This bug once truncated the MLB pitching leaderboard silently.
