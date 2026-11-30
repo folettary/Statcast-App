@@ -47,10 +47,8 @@ import android.view.TextureView;
 import android.view.Surface;
 import android.view.ViewOutlineProvider;
 import android.view.ViewGroup;
-import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
-import android.webkit.WebView;
 import android.widget.*;
 
 import org.json.JSONArray;
@@ -79,7 +77,7 @@ public class MainActivity extends Activity {
     // ===== TEMP PREVIEW: treat completed games as live so the live tracker design can be
     // reviewed against real data. Set back to false to restore normal behavior. (v277) =====
     static boolean DEBUG_FORCE_LIVE = false;
-    static boolean DEBUG_TRACKING_WINDOW = true; // v375: show full pitch-tracking window bounds
+    static boolean DEBUG_TRACKING_WINDOW = false; // v375: pitch-tracking window bounds overlay (v471: off by default; the user toggle still persists)
     static boolean DEBUG_LIVE_HUD = false; // v439: on-screen live-state readout to diagnose animations
     private String liveHudState = "—";    // updated each poll; shown when DEBUG_LIVE_HUD is on
     private int liveHudPollCount = 0;
@@ -87,7 +85,6 @@ public class MainActivity extends Activity {
     private static final String PREF_TRACKING_WINDOW = "pitch_tracking_window_overlay";
     private enum StatScope { HIT_ONLY, PITCH_ONLY, BOTH }
     private static final int STATCAST_START_YEAR = 2015;
-    private static boolean isDark = false;          // dark mode toggle – static survives recreate()
 
     // Mutable color fields – reassigned in initColors() on each dark/light switch
     private int NAVY, NAVY_2, TEAL, TEAL_DARK, SALMON, AMBER, BG, INK, MUTED, LINE, CARD;
@@ -187,16 +184,12 @@ public class MainActivity extends Activity {
     private Button rankMetricPickerButton;
     private EditText searchInput;
     private ListView suggestionsList;
-    private Spinner teamSpinner;
     private LinearLayout teamChipRow;
     private LinearLayout compareTeamChipRow;
     private TextView compareSelectorLabel;
     private EditText compareSearchInput;
     private ListView compareSuggestionsList;
-    private Spinner compareTeamSpinner;
     private LinearLayout comparePreviewBox;
-    private Spinner seasonSpinner;
-    private Spinner rankMetricSpinner;
     private LinearLayout seasonChipRow;
     private LinearLayout seasonColView;
     // v333: last-rendered slate, so a standout fetch can rebuild tiles without a network refetch.
@@ -205,7 +198,7 @@ public class MainActivity extends Activity {
     private LinearLayout rankControlContainer;
     private final ArrayList<TextView> seasonChips = new ArrayList<>();
     private final ArrayList<TextView> rankMetricChips = new ArrayList<>();
-    private int selectedSeasonValue = Calendar.getInstance().get(Calendar.YEAR);
+    private int selectedSeasonValue = 0; // v471: set from latestSeason() in buildUi()
     private int selectedRankMetricPosition = -1; // -1 = All selected stats
     private Button metricPickerButton;
     private LinearLayout selectedPreviewBox;
@@ -308,8 +301,6 @@ public class MainActivity extends Activity {
     private final ArrayList<Team> allTeams = new ArrayList<>();
     private PlayerSuggestionAdapter suggestionsAdapter;
     private PlayerSuggestionAdapter compareSuggestionsAdapter;
-    private ArrayAdapter<String> teamAdapter;
-    private ArrayAdapter<String> compareTeamAdapter;
     private Player selectedPlayer;
     private Player comparePlayer;
     private Team selectedTeam;
@@ -343,7 +334,6 @@ public class MainActivity extends Activity {
     private View activeCarouselTicker = null;
     private LinearLayout activePlayFeedHost = null; // v407: play feed below the persistent carousel
     private FrameLayout activeLiveScoreHeroHost = null; // v354: live score/inning hero refreshes during tracker polls
-    private final Set<String> betweenInningDueUpSeen = new HashSet<>(); // v355: first render emphasizes last play, later render emphasizes due up
     private int liveContextCarouselGamePk = -1;                 // v358: preserve ticker continuity across tracker rebuilds
     private int liveContextCarouselScrollX = 0;
     private int liveContextCarouselCycleWidth = 0;
@@ -371,11 +361,8 @@ public class MainActivity extends Activity {
     private boolean liveAbPendingForBurst = false; // v442: current AB still pending → keep bursting
     private int lockedTrackerHostH = 0;             // v443: real measured tracker height (anti-reflow)
     // v447: persistent sub-hosts inside the LIVE tracker card, so the poll can update one section in
-    // place without rebuilding (and fading) the whole card. headerHost = matchup row; zoneHost = pitch
-    // zone + legend; slotHost = result/event slot. Built once per live-card mount; reused on polls.
-    private FrameLayout activeTrackerHeaderHost = null;
+    // place without rebuilding (and fading) the whole card. Built once per live-card mount; reused on polls.
     private FrameLayout activeTrackerZoneHost = null;   // v454: pitch zone + legend region (now used)
-    private FrameLayout activeTrackerSlotHost = null;
     private FrameLayout activeTrackerCenterHost = null; // v450: count/bases/outs block
     private String trackerHeaderSig = "", trackerZoneSig = "", trackerSlotSig = "", trackerCenterSig = "", trackerZoneRegionSig = "";
     private static final long BURST_POLL_MS = 700L;        // fast poll cadence while awaiting
@@ -419,8 +406,6 @@ public class MainActivity extends Activity {
     // The lens picker and preset rows are constrained by this mode so we do not blend hitting and pitching accidentally.
     private String activeTeamMatchupCardMode = "overall";
     private boolean metricsManuallyCustomized = false;
-    // v134: stat picker browsing is separate from applying full-card comparison presets.
-    private String activeStatCategory = "all";
     // v143: one Lens drives both the scored matchup card and the default rows shown below.
     // Advanced escape hatch: temporarily show all available rows while keeping the card scored by the Lens.
     private boolean showAllResultsStats = false;
@@ -605,7 +590,6 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             getWindow().setDecorFitsSystemWindows(true);
         }
-        isDark = false; // v28 uses one polished light theme.
         DEBUG_TRACKING_WINDOW = getPreferences(MODE_PRIVATE).getBoolean(PREF_TRACKING_WINDOW, DEBUG_TRACKING_WINDOW);
         initColors();
         long maxKb = Runtime.getRuntime().maxMemory() / 1024;
@@ -618,6 +602,8 @@ public class MainActivity extends Activity {
         setPrimaryTab(TAB_HOME);
         loadTeamsAndPlayers();
         fetchTodayGames();
+        refreshSeasonDatesAsync();          // v471: real Opening Day for latestSeason()
+        deleteStaleSeasonStatsCachesAsync(); // v471: drop pre-v2 season stats caches
         seedDefaultFavoriteOnce(); // v469: Padres as a default favorite (one-time, before onboarding)
         // v466: first-launch newcomer guide (once). Posted so it overlays after the first frame.
         root.post(() -> { if (!hasSeenOnboarding()) showOnboardingGuide(true); });
@@ -775,52 +761,29 @@ public class MainActivity extends Activity {
 
 
     private void initColors() {
-        if (isDark) {
-            NAVY     = Color.rgb(9, 15, 28);
-            NAVY_2   = Color.rgb(18, 38, 70);
-            TEAL     = Color.rgb(13, 178, 163);
-            TEAL_DARK= Color.rgb(0, 145, 132);
-            SALMON   = Color.rgb(255, 122, 107);
-            AMBER    = Color.rgb(255, 190, 89);
-            BG       = Color.rgb(13, 18, 30);
-            INK      = Color.rgb(238, 245, 252);   // primary text
-            INK_SOFT = Color.rgb(212, 223, 238);   // secondary text / values
-            INK_DIM  = Color.rgb(184, 198, 220);   // tertiary / supporting copy
-            // v231: EYEBROW/FAINT were 140/96 luminance in v228 — readable on flat dark, but the
-            // app's surfaces are frequently TEAM-COLOR-TINTED (bright red/orange/gold glows on
-            // the matchup hero), where those tiers dropped below readable contrast and text like
-            // team city names, section eyebrows, and stat-row labels washed out. Both tiers are
-            // lifted so they clear ~3:1+ on tinted surfaces while staying clearly below INK_DIM
-            // in the hierarchy.
-            EYEBROW  = Color.rgb(168, 182, 205);   // small-caps labels, captions
-            FAINT    = Color.rgb(140, 154, 178);   // hints, faint meta
-            MUTED    = Color.rgb(168, 182, 205);   // legacy alias → EYEBROW tier
-            LINE     = Color.rgb(38, 52, 74);
-            CARD     = Color.rgb(20, 28, 44);
-        } else {
-            NAVY     = Color.rgb(10, 23, 55);
-            NAVY_2   = Color.rgb(21, 53, 97);
-            TEAL     = Color.rgb(13, 178, 163);
-            TEAL_DARK= Color.rgb(0, 125, 115);
-            SALMON   = Color.rgb(255, 122, 107);
-            AMBER    = Color.rgb(255, 190, 89);
-            BG       = Color.rgb(242, 246, 251);
-            // v233 FIX: this branch (isDark=false) is the one the app actually runs. But every
-            // SURFACE in the app is dark (dark navy cards, team-tinted panels) — the isDark flag
-            // is a historical artifact, not a real light theme. In v228 I consolidated ~290 text
-            // colors onto these tokens and set them to DARK values here (correct for a true light
-            // theme, wrong for this app), which made labels render dark-on-dark — the invisible
-            // text. The neutral TEXT tokens must be BRIGHT because they sit on dark surfaces.
-            // Structural tokens (BG/LINE/CARD) stay as-is.
-            INK      = Color.rgb(238, 245, 252);
-            INK_SOFT = Color.rgb(214, 224, 240);
-            INK_DIM  = Color.rgb(188, 202, 224);
-            EYEBROW  = Color.rgb(166, 180, 204);
-            FAINT    = Color.rgb(140, 154, 178);
-            MUTED    = Color.rgb(166, 180, 204);   // legacy alias → EYEBROW tier
-            LINE     = Color.rgb(221, 229, 241);
-            CARD     = Color.WHITE;
-        }
+        // v471: the isDark branch was unreachable (isDark was forced false in onCreate) and is gone.
+        // These are the values the app has always run with: dark surfaces, bright text tokens.
+        NAVY     = Color.rgb(10, 23, 55);
+        NAVY_2   = Color.rgb(21, 53, 97);
+        TEAL     = Color.rgb(13, 178, 163);
+        TEAL_DARK= Color.rgb(0, 125, 115);
+        SALMON   = Color.rgb(255, 122, 107);
+        AMBER    = Color.rgb(255, 190, 89);
+        BG       = Color.rgb(242, 246, 251);
+        // v233 FIX: every SURFACE in the app is dark (dark navy cards, team-tinted panels), even
+        // though these were once the "light theme" values. In v228 ~290 text
+        // colors onto these tokens and set them to DARK values here (correct for a true light
+        // theme, wrong for this app), which made labels render dark-on-dark — the invisible
+        // text. The neutral TEXT tokens must be BRIGHT because they sit on dark surfaces.
+        // Structural tokens (BG/LINE/CARD) stay as-is.
+        INK      = Color.rgb(238, 245, 252);
+        INK_SOFT = Color.rgb(214, 224, 240);
+        INK_DIM  = Color.rgb(188, 202, 224);
+        EYEBROW  = Color.rgb(166, 180, 204);
+        FAINT    = Color.rgb(140, 154, 178);
+        MUTED    = Color.rgb(166, 180, 204);   // legacy alias → EYEBROW tier
+        LINE     = Color.rgb(221, 229, 241);
+        CARD     = Color.WHITE;
         // v29: font weight ladder (color-independent; system-cached)
         tfRegular = Typeface.create("sans-serif",        Typeface.NORMAL);
         tfMedium  = Typeface.create("sans-serif-medium", Typeface.NORMAL);
@@ -908,7 +871,7 @@ public class MainActivity extends Activity {
         helpBtn.setOnClickListener(v -> showOnboardingGuide(false));
         appBar.addView(helpBtn, helpLp);
 
-        TextView versionBadge = text("v470", 9, Color.argb(150, 213, 238, 236), true);
+        TextView versionBadge = text("v471", 9, Color.argb(150, 213, 238, 236), true);
         versionBadge.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
         appBar.addView(versionBadge);
 
@@ -1029,12 +992,6 @@ public class MainActivity extends Activity {
         suggestionsList.setBackground(roundedStroke(Color.rgb(9, 15, 28), Color.argb(88, 118, 155, 198), 18, 1));
         form.addView(suggestionsList, new LinearLayout.LayoutParams(-1, dp(248)));
 
-        teamSpinner = new Spinner(this);
-        teamAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, new ArrayList<>());
-        teamSpinner.setAdapter(teamAdapter);
-        teamSpinner.setVisibility(View.GONE);
-        form.addView(teamSpinner, new LinearLayout.LayoutParams(dp(1), dp(1)));
-
         teamPickerButton = secondaryActionButton("Choose Team");
         teamPickerButton.setVisibility(View.GONE);
         teamPickerButton.setForeground(ripple(false));
@@ -1087,12 +1044,6 @@ public class MainActivity extends Activity {
         compareSuggestionsList.setBackground(roundedStroke(Color.rgb(9, 15, 28), Color.argb(88, 118, 155, 198), 18, 1));
         form.addView(compareSuggestionsList, new LinearLayout.LayoutParams(-1, dp(258)));
 
-        compareTeamSpinner = new Spinner(this);
-        compareTeamAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, new ArrayList<>());
-        compareTeamSpinner.setAdapter(compareTeamAdapter);
-        compareTeamSpinner.setVisibility(View.GONE);
-        form.addView(compareTeamSpinner, new LinearLayout.LayoutParams(dp(1), dp(1)));
-
         compareTeamPickerButton = secondaryActionButton("Choose Team B");
         compareTeamPickerButton.setVisibility(View.GONE);
         compareTeamPickerButton.setForeground(ripple(false));
@@ -1131,15 +1082,7 @@ public class MainActivity extends Activity {
         seasonCol.setOrientation(LinearLayout.VERTICAL);
         seasonCol.setVisibility(View.GONE); // hidden until a player/team is selected (shown on profiles)
         seasonCol.addView(sectionEyebrow("SEASON"));
-        seasonSpinner = new Spinner(this);
-        seasonSpinner.setVisibility(View.GONE);
-        ArrayList<String> years = new ArrayList<>();
-        int currentYear = Calendar.getInstance().get(Calendar.YEAR);
-        selectedSeasonValue = currentYear;
-        for (int y = currentYear; y >= STATCAST_START_YEAR; y--) years.add(String.valueOf(y));
-        ArrayAdapter<String> yearAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, years);
-        seasonSpinner.setAdapter(yearAdapter);
-        seasonCol.addView(seasonSpinner, new LinearLayout.LayoutParams(dp(1), dp(1)));
+        selectedSeasonValue = latestSeason();
         seasonChipRow = new LinearLayout(this);
         seasonChipRow.setOrientation(LinearLayout.HORIZONTAL);
         HorizontalScrollView seasonScroll = horizontalChipScroller(seasonChipRow);
@@ -1155,9 +1098,6 @@ public class MainActivity extends Activity {
         controlsCard.addView(rankControlContainer, rankControlsLp);
 
         rankControlContainer.addView(sectionEyebrow("RANKING STAT"));
-        rankMetricSpinner = new Spinner(this);
-        rankMetricSpinner.setVisibility(View.GONE);
-        rankControlContainer.addView(rankMetricSpinner, new LinearLayout.LayoutParams(dp(1), dp(1)));
         rankMetricPickerButton = secondaryActionButton("Ranking stat: OPS");
         rankMetricPickerButton.setForeground(ripple(false));
         LinearLayout.LayoutParams rankPickerLp = matchWrap();
@@ -1166,7 +1106,7 @@ public class MainActivity extends Activity {
         rankMetricChipRow = new LinearLayout(this);
         rankMetricChipRow.setOrientation(LinearLayout.HORIZONTAL);
         rankMetricChipRow.setVisibility(View.GONE);
-        rebuildRankMetricSpinner();
+        rebuildRankMetrics();
 
         // v28: no bottom action row. Data loads immediately when mode/selection changes.
         compareButton = primaryActionButton("Compare");
@@ -1411,13 +1351,6 @@ public class MainActivity extends Activity {
         if (mainScroll != null) mainScroll.post(() -> mainScroll.smoothScrollTo(0, 0));
     }
 
-    private TextView heroPill(String label) {
-        TextView tv = text(label, 12, Color.WHITE, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(8), dp(9), dp(8), dp(9));
-        tv.setBackground(roundedStroke(Color.argb(38, 255, 255, 255), Color.argb(80, 255, 255, 255), 16, 1));
-        return tv;
-    }
 
     private Button pillButton(String label, boolean active) {
         Button b = new Button(this);
@@ -1829,17 +1762,6 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    private String capLogoFallback(Team team) {
-        if (team == null) return "";
-        String abbr = safe(team.abbr).toUpperCase(Locale.US).replaceAll("[^A-Z]", "");
-        if (abbr.equals("LAD")) return "LA";
-        if (abbr.equals("NYY") || abbr.equals("NYM")) return "NY";
-        if (abbr.equals("BOS")) return "B";
-        if (abbr.equals("CWS")) return "SOX";
-        if (abbr.equals("WSH")) return "W";
-        if (abbr.equals("ATH")) return "A";
-        return abbr;
-    }
 
 
     // v263: On the Home page, a start time is only useful before first pitch.
@@ -2605,14 +2527,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return "players";
     }
 
-    private LinkedHashSet<String> metricKeysForSideOnly(String role) {
-        LinkedHashSet<String> keys = new LinkedHashSet<>();
-        for (Metric m : metrics) {
-            if ("pitch".equals(role) && "pitch".equals(m.side)) keys.add(m.key);
-            else if ("hit".equals(role) && "hit".equals(m.side)) keys.add(m.key);
-        }
-        return keys;
-    }
 
     private void constrainSelectedMetricsToPlayerRole(String role, boolean fillIfEmpty) {
         if ("two".equals(role)) role = "both";
@@ -2644,7 +2558,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         if (keyEdgeMetricKeys.isEmpty()) keyEdgeMetricKeys.addAll(defaultKeyEdgeForRole(role, selectedMetricKeys));
 
         selectedRankMetricPosition = -1;
-        rebuildRankMetricSpinner();
+        rebuildRankMetrics();
         updateMetricPickerLabel();
         syncMetricChecks();
     }
@@ -3205,17 +3119,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return tv;
     }
 
-    private TextView homeSecondaryButton(String label, int accent) {
-        TextView tv = text(label, 12, Color.WHITE, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(10), dp(12), dp(10), dp(12));
-        tv.setBackground(roundedGradient(new int[] {
-                Color.argb(244, 8, 14, 25),
-                Color.argb(230, Math.max(9, Color.red(accent) / 6), Math.max(12, Color.green(accent) / 6), Math.max(18, Color.blue(accent) / 6))
-        }, 18));
-        tv.setForeground(ripple(true));
-        return tv;
-    }
 
     private TextView homeSelectorPill(String label, int accent) {
         TextView tv = text(label, 9, accent, true);
@@ -3461,71 +3364,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     }
 
 
-    private void keepInputAboveKeyboard(View target, int topPaddingDp) {
-        if (mainScroll == null || root == null || target == null) return;
-        target.postDelayed(() -> {
-            try {
-                int[] targetLoc = new int[2];
-                int[] rootLoc = new int[2];
-                target.getLocationOnScreen(targetLoc);
-                root.getLocationOnScreen(rootLoc);
-                int y = mainScroll.getScrollY() + targetLoc[1] - rootLoc[1] - dp(topPaddingDp);
-                mainScroll.smoothScrollTo(0, Math.max(0, y));
-            } catch (Exception ignored) {}
-        }, 170);
-    }
 
-    private LinearLayout buildStickyModeNav() {
-        LinearLayout outer = new LinearLayout(this);
-        outer.setOrientation(LinearLayout.VERTICAL);
-        // v77: screenshot-friendly dock. No teal block, no heavy module; it should read like premium app chrome.
-        outer.setPadding(dp(12), dp(1), dp(12), dp(3));
-        outer.setBackground(rounded(Color.TRANSPARENT, 0));
-        outer.setElevation(dp(5));
-        if (Build.VERSION.SDK_INT >= 20) {
-            outer.setOnApplyWindowInsetsListener((v, insets) -> {
-                int bottom = Math.max(dp(3), insets.getSystemWindowInsetBottom() + dp(1));
-                v.setPadding(dp(12), dp(1), dp(12), bottom);
-                return insets;
-            });
-        }
-
-        LinearLayout chrome = new LinearLayout(this);
-        chrome.setOrientation(LinearLayout.VERTICAL);
-        chrome.setPadding(dp(3), dp(3), dp(3), dp(3));
-        chrome.setBackground(roundedGradient(new int[] {
-                Color.argb(244, 5, 10, 18),
-                Color.argb(238, 8, 18, 32),
-                Color.argb(232, 7, 28, 42)
-        }, 18));
-        chrome.setElevation(dp(6));
-
-        LinearLayout nav = new LinearLayout(this);
-        nav.setOrientation(LinearLayout.HORIZONTAL);
-        nav.setPadding(dp(1), dp(1), dp(1), dp(1));
-        nav.setBackground(roundedStroke(Color.argb(10, 255, 255, 255), Color.argb(32, 255, 255, 255), 15, 1));
-        stickyCompareButton = pillButton("Matchup", true);
-        stickyProfileButton = pillButton("Profile", false);
-        stickyRankingsButton = pillButton("Rankings", false);
-        styleStickyNavButtonBase(stickyCompareButton);
-        styleStickyNavButtonBase(stickyProfileButton);
-        styleStickyNavButtonBase(stickyRankingsButton);
-        stickyCompareButton.setForeground(ripple(true));
-        stickyProfileButton.setForeground(ripple(true));
-        stickyRankingsButton.setForeground(ripple(true));
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, dp(32), 1);
-        leftLp.setMargins(dp(2), dp(1), dp(2), dp(1));
-        LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(0, dp(32), 1);
-        midLp.setMargins(dp(2), dp(1), dp(2), dp(1));
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, dp(32), 1);
-        rightLp.setMargins(dp(2), dp(1), dp(2), dp(1));
-        nav.addView(stickyCompareButton, leftLp);
-        nav.addView(stickyProfileButton, midLp);
-        nav.addView(stickyRankingsButton, rightLp);
-        chrome.addView(nav, matchWrap());
-        outer.addView(chrome, matchWrap());
-        return outer;
-    }
 
     private void styleStickyNavButtonBase(Button b) {
         if (b == null) return;
@@ -3580,7 +3419,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
                 TextView chip = choiceChip(t.abbr == null || t.abbr.isEmpty() ? initials(t.name) : t.abbr, active);
                 chip.setOnClickListener(v -> {
                     selectedTeam = allTeams.get(index);
-                    if (teamSpinner != null) teamSpinner.setSelection(index);
                     buildTeamChips();
                     renderSelectionPreview();
                     updateTeamPickerButtons();
@@ -3598,7 +3436,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
                 TextView chip = choiceChip(t.abbr == null || t.abbr.isEmpty() ? initials(t.name) : t.abbr, active);
                 chip.setOnClickListener(v -> {
                     compareTeam = allTeams.get(index);
-                    if (compareTeamSpinner != null) compareTeamSpinner.setSelection(index);
                     buildTeamChips();
                     updateTeamPickerButtons();
                     if (teamMode && headToHeadMode) { renderComparePreview(); refreshHeadToHeadIfReady(); }
@@ -3698,14 +3535,12 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
             Team t = visible.get(position);
             if (primarySide) {
                 selectedTeam = t;
-                syncTeamSpinner(teamSpinner, t);
                 buildTeamChips();
                 renderSelectionPreview();
                 statusView.setText(statusTextForMode());
                 refreshAfterPrimarySelection();
             } else {
                 compareTeam = t;
-                syncTeamSpinner(compareTeamSpinner, t);
                 buildTeamChips();
                 renderComparePreview();
                 refreshHeadToHeadIfReady();
@@ -3732,29 +3567,9 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         hideKeyboard();
     }
 
-    private ArrayList<String> teamPickerLabels(ArrayList<Team> teams, boolean primarySide) {
-        ArrayList<String> labels = new ArrayList<>();
-        for (Team t : teams) {
-            boolean active = primarySide
-                    ? (selectedTeam != null && selectedTeam.key().equals(t.key()))
-                    : (compareTeam != null && compareTeam.key().equals(t.key()));
-            labels.add((active ? "✓ " : "   ") + t.name + "  ·  " + t.abbr);
-        }
-        return labels;
-    }
-
-    private void syncTeamSpinner(Spinner spinner, Team team) {
-        if (spinner == null || team == null) return;
-        for (int i = 0; i < allTeams.size(); i++) {
-            if (allTeams.get(i).key().equals(team.key())) {
-                spinner.setSelection(i);
-                return;
-            }
-        }
-    }
 
     private void showRankMetricPickerDialog() {
-        rebuildRankMetricSpinner();
+        rebuildRankMetrics();
         final String role = allowedMetricRoleForCurrentContext();
 
         LinearLayout sheet = verticalCard(26, new int[] {
@@ -3870,7 +3685,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         list.setOnItemClickListener((parent, view, position, id) -> {
             if (position < 0 || position >= visibleIndexes.size()) return;
             selectedRankMetricPosition = visibleIndexes.get(position);
-            if (rankMetricSpinner != null) rankMetricSpinner.setSelection(selectedRankMetricPosition < 0 ? 0 : selectedRankMetricPosition + 1);
             refreshRankMetricChips();
             updateRankMetricPickerButton();
             refreshRankingsIfActive();
@@ -3981,7 +3795,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         if (seasonChipRow == null) return;
         seasonChipRow.removeAllViews();
         seasonChips.clear();
-        int currentYear = Calendar.getInstance().get(Calendar.YEAR);
+        int currentYear = latestSeason(); // v471: no chip for a season that hasn't started
         for (int y = currentYear; y >= STATCAST_START_YEAR; y--) {
             final int year = y;
             TextView chip = choiceChip(String.valueOf(year), year == selectedSeasonValue);
@@ -4006,15 +3820,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
 
     private void setSelectedSeason(int year) {
         selectedSeasonValue = year;
-        if (seasonSpinner != null && seasonSpinner.getAdapter() != null) {
-            for (int i = 0; i < seasonSpinner.getAdapter().getCount(); i++) {
-                Object item = seasonSpinner.getAdapter().getItem(i);
-                if (item != null && item.toString().equals(String.valueOf(year))) {
-                    seasonSpinner.setSelection(i);
-                    break;
-                }
-            }
-        }
         refreshSeasonChips();
         if (rankingsModeActive) showStandings();
         else if (headToHeadMode) refreshHeadToHeadIfReady();
@@ -4031,7 +3836,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         TextView allChip = choiceChip("All", selectedRankMetricPosition < 0);
         allChip.setOnClickListener(v -> {
             selectedRankMetricPosition = -1;
-            if (rankMetricSpinner != null) rankMetricSpinner.setSelection(0);
             refreshRankMetricChips();
             refreshRankingsIfActive();
         });
@@ -4063,7 +3867,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         TextView chip = choiceChip(m.label, selectedRankMetricPosition == index);
         chip.setOnClickListener(v -> {
             selectedRankMetricPosition = index;
-            if (rankMetricSpinner != null) rankMetricSpinner.setSelection(index + 1);
             refreshRankMetricChips();
             refreshRankingsIfActive();
         });
@@ -4216,14 +4019,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
                 : roundedStroke(Color.argb(8, 255, 255, 255), Color.argb(70, 190, 214, 236), 16, 1));
     }
 
-    private void styleSubModeButton(Button b, boolean active, String label) {
-        if (b == null) return;
-        b.setText(label);
-        b.setTextColor(active ? Color.WHITE : INK);
-        b.setBackground(active
-                ? roundedGradientStroke(new int[] { Color.rgb(45, 92, 138), Color.rgb(8, 28, 45) }, 18, Color.argb(128, 120, 210, 255), 1)
-                : roundedStroke(Color.argb(12, 255, 255, 255), Color.argb(70, 190, 214, 236), 18, 1));
-    }
 
     private void updatePrimarySelectorLabel() {
         if (primarySelectorLabel == null) return;
@@ -4376,21 +4171,13 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return list;
     }
 
-    private void rebuildRankMetricSpinner() {
+    private void rebuildRankMetrics() {
         rankMetrics.clear();
         rankMetrics.addAll(metricsForCurrentContext());
-        ArrayList<String> metricLabels = new ArrayList<>();
-        metricLabels.add("All");
-        for (Metric m : rankMetrics) metricLabels.add(m.label);
-        if (rankMetricSpinner != null) {
-            ArrayAdapter<String> rankAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, metricLabels);
-            rankMetricSpinner.setAdapter(rankAdapter);
-        }
         int def = defaultRankingMetricIndex();
         if (selectedRankMetricPosition >= rankMetrics.size()) selectedRankMetricPosition = def;
         if (selectedRankMetricPosition < -1) selectedRankMetricPosition = def;
         if (selectedRankMetricPosition == -1 && def >= 0) selectedRankMetricPosition = def;
-        if (rankMetricSpinner != null) rankMetricSpinner.setSelection(selectedRankMetricPosition < 0 ? 0 : selectedRankMetricPosition + 1);
         refreshRankMetricChips();
         updateRankMetricPickerButton();
     }
@@ -4515,11 +4302,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return p;
     }
 
-    private boolean hasKey(String[] keys, String key) {
-        if (keys == null || key == null) return false;
-        for (String k : keys) if (key.equals(k)) return true;
-        return false;
-    }
 
     private String teamCardMode() {
         String mode = safe(activeTeamMatchupCardMode).toLowerCase(Locale.US);
@@ -4920,51 +4702,20 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
             activeResultsStatCategory = "all";
         }
         selectedRankMetricPosition = -1;
-        rebuildRankMetricSpinner();
+        rebuildRankMetrics();
         updateMetricPickerLabel();
         syncMetricChecks();
     }
 
-    private LinkedHashSet<String> checkedMetricKeys(Map<String, CheckBox> boxes) {
-        LinkedHashSet<String> keys = new LinkedHashSet<>();
-        if (boxes == null) return keys;
-        for (Map.Entry<String, CheckBox> e : boxes.entrySet()) {
-            CheckBox cb = e.getValue();
-            if (cb != null && cb.isChecked()) keys.add(e.getKey());
-        }
-        return keys;
-    }
 
-    private void updateStatsDialogPresetPill(TextView pill, Map<String, CheckBox> boxes, String role) {
-        if (pill == null) return;
-        String preset = metricPresetNameForRole(checkedMetricKeys(boxes), role);
-        boolean custom = "Custom".equals(preset);
-        pill.setText(custom ? "Lens · Custom" : "Lens · " + preset);
-        int accent = custom ? INK_DIM : Color.rgb(246, 198, 68);
-        pill.setTextColor(custom ? INK_SOFT : Color.rgb(255, 235, 152));
-        pill.setBackground(roundedGradientStroke(new int[] {
-                Color.argb(210, 6, 10, 18),
-                Color.argb(160, Color.red(accent), Color.green(accent), Color.blue(accent))
-        }, 14, Color.argb(custom ? 66 : 124, Color.red(accent), Color.green(accent), Color.blue(accent)), 1));
-    }
 
-    private void resetKeyEdgeMetricsForSelectedStats() {
-        keyEdgeMetricKeys.clear();
-        keyEdgeMetricKeys.addAll(defaultKeyEdgeForPresetAndRole(activeComparisonPreset, allowedMetricRoleForCurrentContext(), selectedMetricKeys));
-    }
 
     private String[] defaultKeyEdgeOrder() {
         return new String[] { "teamRunDiff", "teamRPG", "teamRAPG", "teamOPS", "teamOppOps", "teamXWOBA", "teamPXWOBA", "teamBBMinusKPct", "teamPitchKMinusBBPct", "ops", "wOBA", "xwOBA", "obp", "slg", "barrelPct", "hardHitPct", "whiffPct", "bbPct", "kPct", "bbMinusKPct", "era", "whip", "pxwOBA", "pitchKMinusBBPct", "pWhiffPct", "pBarrelPct", "pHardHitPct", "bb9", "k9", "pHr9" };
     }
 
-    private LinkedHashSet<String> firstKeyEdgeFrom(Set<String> keys) {
-        return defaultKeyEdgeForRole(allowedMetricRoleForCurrentContext(), keys);
-    }
 
 
-    private String metricPresetName(Set<String> keys) {
-        return metricPresetNameForRole(keys, allowedMetricRoleForCurrentContext());
-    }
 
     private LinkedHashSet<String> metricKeysForPreset(String preset) {
         return metricKeysForPresetAndRole(preset, allowedMetricRoleForCurrentContext());
@@ -5355,7 +5106,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
             activeResultsStatCategory = "all";
             if (keyEdgeMetricKeys.isEmpty()) keyEdgeMetricKeys.addAll(defaultKeyEdgeForRole(role, selectedMetricKeys));
             selectedRankMetricPosition = -1;
-            rebuildRankMetricSpinner();
+            rebuildRankMetrics();
             updateMetricPickerLabel();
             syncMetricChecks();
             refreshAfterLensChangeKeepScroll();
@@ -5387,36 +5138,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         if (mainScroll != null) mainScroll.post(() -> mainScroll.scrollTo(0, keepY));
     }
 
-    private void addDialogLensCard(LinearLayout row, LinkedHashMap<String, TextView> presetChips, String presetKey, String label, Map<String, CheckBox> boxes, Map<String, CheckBox> keyBoxes, String role, TextView presetPill) {
-        String preview = lensPreviewForPreset(presetKey, role);
-        TextView card = dialogLensCard(label, preview, () -> {
-            setDialogPreset(boxes, keyBoxes, presetKey, role);
-            updateStatsDialogPresetState(presetPill, boxes, role, presetChips);
-        });
-        card.setTag(presetKey);
-        presetChips.put(presetKey, card);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(70), 1);
-        if (row.getChildCount() > 0) lp.setMargins(dp(7), 0, 0, 0);
-        row.addView(card, lp);
-    }
 
-    private TextView dialogLensCard(String label, String preview, Runnable action) {
-        TextView tv = text(label + "\n" + preview, 10, INK, true);
-        tv.setGravity(Gravity.CENTER_VERTICAL);
-        tv.setPadding(dp(9), dp(7), dp(9), dp(7));
-        tv.setSingleLine(false);
-        tv.setMaxLines(3);
-        tv.setEllipsize(TextUtils.TruncateAt.END);
-        tv.setLineSpacing(dp(1), 0.96f);
-        tv.setBackground(roundedGradientStroke(new int[] {
-                Color.argb(230, 7, 12, 23),
-                Color.argb(212, 12, 31, 46)
-        }, 15, Color.argb(82, 95, 230, 220), 1));
-        tv.setForeground(ripple(true));
-        tv.setOnClickListener(v -> action.run());
-        attachPremiumPress(tv, 0.97f);
-        return tv;
-    }
 
     private String lensPreviewForPreset(String preset, String role) {
         preset = normalizePresetKey(preset);
@@ -5439,20 +5161,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return b.toString();
     }
 
-    private void addDialogPresetChip(LinearLayout row, LinkedHashMap<String, TextView> presetChips, String presetKey, String label, Map<String, CheckBox> boxes, Map<String, CheckBox> keyBoxes, String role, TextView presetPill) {
-        TextView chip = dialogPresetChip(label, () -> {
-            setDialogPreset(boxes, keyBoxes, presetKey, role);
-            updateStatsDialogPresetState(presetPill, boxes, role, presetChips);
-        });
-        chip.setTag(presetKey);
-        presetChips.put(presetKey, chip);
-        row.addView(chip, weightLp());
-    }
 
-    private void updateStatsDialogPresetState(TextView pill, Map<String, CheckBox> boxes, String role, LinkedHashMap<String, TextView> presetChips) {
-        updateStatsDialogPresetPill(pill, boxes, role);
-        refreshDialogPresetHighlights(presetChips, activePresetKeyForRole(checkedMetricKeys(boxes), role));
-    }
 
     private String activePresetKeyForRole(Set<String> keys, String role) {
         LinkedHashSet<String> normalized = new LinkedHashSet<>();
@@ -5469,34 +5178,8 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return "custom";
     }
 
-    private void refreshDialogPresetHighlights(LinkedHashMap<String, TextView> chips, String activePreset) {
-        if (chips == null) return;
-        for (Map.Entry<String, TextView> e : chips.entrySet()) styleDialogPresetChip(e.getValue(), e.getKey().equals(activePreset));
-    }
 
-    private void styleDialogPresetChip(TextView tv, boolean active) {
-        if (tv == null) return;
-        tv.setTextColor(active ? Color.rgb(10, 14, 22) : INK);
-        tv.setShadowLayer(0, 0, 0, Color.TRANSPARENT);
-        tv.setBackground(active
-                ? roundedGradientStroke(new int[] { Color.rgb(255, 245, 132), Color.rgb(244, 192, 54), Color.rgb(217, 132, 24) }, 15, Color.argb(230, 255, 245, 142), 2)
-                : roundedGradientStroke(new int[] { Color.argb(230, 7, 12, 23), Color.argb(212, 12, 31, 46) }, 15, Color.argb(82, 95, 230, 220), 1));
-    }
 
-    private TextView dialogPresetChip(String label, Runnable action) {
-        TextView tv = text(label, 11, INK, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(7), dp(8), dp(7), dp(8));
-        tv.setSingleLine(true);
-        tv.setBackground(roundedGradientStroke(new int[] {
-                Color.argb(230, 7, 12, 23),
-                Color.argb(212, 12, 31, 46)
-        }, 15, Color.argb(82, 95, 230, 220), 1));
-        tv.setForeground(ripple(true));
-        tv.setOnClickListener(v -> action.run());
-        attachPremiumPress(tv, 0.97f);
-        return tv;
-    }
 
     private TextView statsDialogAction(String label, boolean primary) {
         TextView tv = text(label, 12, primary ? Color.rgb(11, 13, 20) : INK, true);
@@ -5517,21 +5200,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return n;
     }
 
-    private void setDialogPreset(Map<String, CheckBox> boxes, Map<String, CheckBox> keyBoxes, String preset, String role) {
-        Set<String> keys = metricKeysForPresetAndRole(preset, role);
-        LinkedHashSet<String> keyDefaults = defaultKeyEdgeForPresetAndRole(preset, role, keys);
-        for (Map.Entry<String, CheckBox> e : boxes.entrySet()) {
-            CheckBox cb = e.getValue();
-            if (cb != null) cb.setChecked(keys.contains(e.getKey()));
-        }
-        int keyCount = 0;
-        for (Map.Entry<String, CheckBox> e : keyBoxes.entrySet()) {
-            CheckBox cb = e.getValue();
-            boolean checked = keyDefaults.contains(e.getKey()) && keyCount < 8;
-            if (cb != null) cb.setChecked(checked);
-            if (checked) keyCount++;
-        }
-    }
 
     private void renderSelectionPreview() {
         if (selectedPreviewBox == null) return;
@@ -5616,117 +5284,10 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         }
     }
 
-    private String[] categoryKeysForRole(String role) {
-        if (isTeamMetricContext()) return new String[] { "all", "recommended", "traditional", "teamOverall", "teamOffense", "teamPitchingDefense", "statcastAdvanced", "plateDiscipline", "powerContact", "runPrevention", "moreStats" };
-        if ("pitch".equals(role)) return new String[] { "all", "recommended", "traditional", "statcastAdvanced", "plateDiscipline", "powerContact", "runPrevention", "moreStats" };
-        return new String[] { "all", "recommended", "traditional", "statcastAdvanced", "plateDiscipline", "powerContact", "speedBaserunning", "moreStats" };
-    }
 
-    private String categoryLabel(String key) {
-        String k = normalizePresetKey(key);
-        if ("all".equals(k)) return "All";
-        if ("recommended".equals(k)) return "Recommended";
-        if ("traditional".equals(k)) return "Traditional";
-        if ("teamOverall".equals(k)) return "Team Overall";
-        if ("teamOffense".equals(k)) return "Offense";
-        if ("teamPitchingDefense".equals(k)) return "Pitching/Defense";
-        if ("statcastAdvanced".equals(k)) return "Statcast";
-        if ("plateDiscipline".equals(k)) return "Plate Discipline";
-        if ("powerContact".equals(k)) return "pitch".equals(allowedMetricRoleForCurrentContext()) && !isTeamMetricContext() ? "Power/Contact Allowed" : "Power/Contact";
-        if ("runPrevention".equals(k)) return "Run Prevention";
-        if ("speedBaserunning".equals(k)) return "Speed/Baserunning";
-        if ("moreStats".equals(k)) return "All Stats";
-        if ("luck".equals(k)) return "Luck";
-        return key;
-    }
 
-    private boolean metricMatchesCategory(Metric m, String category) {
-        if (m == null) return false;
-        String c = normalizePresetKey(category == null ? "all" : category);
-        if ("all".equals(c)) return true;
-        String role = allowedMetricRoleForCurrentContext();
-        if (!roleAllowsMetric(role, m)) return false;
-        LinkedHashSet<String> keys = metricKeysForPresetAndRole(c, role);
-        if (!keys.isEmpty()) return keys.contains(m.key);
-        if ("luck".equals(c)) return m.key.equals("wOBA") || m.key.equals("xwOBA") || m.key.equals("luck");
-        return false;
-    }
 
-    private TextView categoryFilterChip(String key) {
-        boolean active = key.equals(activeStatCategory);
-        TextView tv = filterChip(categoryLabel(key), () -> { activeStatCategory = key; buildMetricFilters(); });
-        tv.setSingleLine(true);
-        tv.setPadding(dp(12), dp(8), dp(12), dp(8));
-        if (active) {
-            tv.setTextColor(Color.rgb(8, 16, 26));
-            tv.setBackground(roundedGradientStroke(new int[] { Color.rgb(255, 243, 140), Color.rgb(88, 210, 232) }, 999, Color.argb(210, 255, 245, 150), 1));
-        } else {
-            tv.setTextColor(INK);
-            tv.setBackground(roundedStroke(Color.argb(16, 255, 255, 255), Color.argb(70, 190, 214, 236), 999, 1));
-        }
-        return tv;
-    }
 
-    private void buildMetricFilters() {
-        filterBox.removeAllViews();
-        activeStatCategory = "all";
-
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.VERTICAL);
-        top.addView(text("Comparison Lens", 14, Color.WHITE, true));
-        String current = metricPresetNameForRole(selectedMetricKeys, allowedMetricRoleForCurrentContext());
-        TextView hint = text("One Lens controls the matchup card, key edge stats, and default rows below. Current: " + current, 12, INK_SOFT, false);
-        hint.setPadding(0, dp(3), 0, dp(8));
-        top.addView(hint);
-        filterBox.addView(top, matchWrap());
-
-        LinearLayout presetRow1 = new LinearLayout(this);
-        presetRow1.setOrientation(LinearLayout.HORIZONTAL);
-        presetRow1.addView(filterChip("Recommended", () -> applyMetricPreset("recommended")), weightLp());
-        presetRow1.addView(filterChip("Traditional", () -> applyMetricPreset("traditional")), weightLp());
-        presetRow1.addView(filterChip("Statcast", () -> applyMetricPreset("statcastAdvanced")), weightLp());
-        filterBox.addView(presetRow1, matchWrap());
-
-        LinearLayout presetRow2 = new LinearLayout(this);
-        presetRow2.setOrientation(LinearLayout.HORIZONTAL);
-        presetRow2.addView(filterChip("Plate Discipline", () -> applyMetricPreset("plateDiscipline")), weightLp());
-        presetRow2.addView(filterChip(isTeamMetricContext() || "hit".equals(allowedMetricRoleForCurrentContext()) ? "Power/Contact" : "Power/Contact Allowed", () -> applyMetricPreset("powerContact")), weightLp());
-        presetRow2.addView(filterChip(isTeamMetricContext() || "pitch".equals(allowedMetricRoleForCurrentContext()) ? "Run Prevention" : "Speed/Baserunning", () -> applyMetricPreset(isTeamMetricContext() || "pitch".equals(allowedMetricRoleForCurrentContext()) ? "runPrevention" : "speedBaserunning")), weightLp());
-        filterBox.addView(presetRow2, matchWrap());
-
-        if (isTeamMetricContext()) {
-            LinearLayout presetRow3 = new LinearLayout(this);
-            presetRow3.setOrientation(LinearLayout.HORIZONTAL);
-            presetRow3.addView(filterChip("Team Overall", () -> applyMetricPreset("teamOverall")), weightLp());
-            presetRow3.addView(filterChip("Offense", () -> applyMetricPreset("teamOffense")), weightLp());
-            presetRow3.addView(filterChip("Pitching/Defense", () -> applyMetricPreset("teamPitchingDefense")), weightLp());
-            filterBox.addView(presetRow3, matchWrap());
-        }
-
-        LinearLayout presetRow4 = new LinearLayout(this);
-        presetRow4.setOrientation(LinearLayout.HORIZONTAL);
-        presetRow4.addView(filterChip("All Stats", () -> applyMetricPreset("all")), weightLp());
-        presetRow4.addView(filterChip("Custom Lens", () -> showMetricPicker()), weightLp());
-        filterBox.addView(presetRow4, matchWrap());
-
-        TextView custom = text("Custom Card", 13, Color.WHITE, true);
-        custom.setPadding(0, dp(12), 0, dp(2));
-        filterBox.addView(custom);
-        TextView customHint = text("Check stats below to create a Custom Lens. Selected stats become the scored card stats and the default rows below.", 11, INK_SOFT, false);
-        customHint.setPadding(0, 0, 0, dp(6));
-        filterBox.addView(customHint);
-
-        metricChecks.clear();
-        ArrayList<Metric> contextMetrics = metricsForCurrentContext();
-        for (int i = 0; i < contextMetrics.size(); i += 2) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.addView(metricCheckChip(contextMetrics.get(i)), weightLp());
-            if (i + 1 < contextMetrics.size()) row.addView(metricCheckChip(contextMetrics.get(i + 1)), weightLp());
-            else row.addView(new Space(this), weightLp());
-            filterBox.addView(row, matchWrap());
-        }
-    }
 
     private TextView filterChip(String label, Runnable onClick) {
         TextView tv = text(label, 13, Color.WHITE, true);
@@ -5737,40 +5298,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return tv;
     }
 
-    private CheckBox metricCheckChip(Metric m) {
-        CheckBox cb = new CheckBox(this);
-        cb.setText(m.label);
-        cb.setTextColor(INK);
-        cb.setTextSize(13);
-        cb.setTypeface(Typeface.DEFAULT_BOLD);
-        cb.setChecked(selectedMetricKeys.contains(m.key));
-        cb.setButtonTintList(ColorStateList.valueOf(TEAL));
-        cb.setPadding(dp(8), dp(6), dp(8), dp(6));
-        cb.setBackground(roundedStroke(INK, LINE, 14, 1));
-        cb.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            if (updatingMetricChecks) return;
-            metricsManuallyCustomized = true;
-            activeComparisonPreset = "custom";
-            showAllResultsStats = false;
-            activeResultsStatCategory = "all";
-            if (isChecked) selectedMetricKeys.add(m.key); else selectedMetricKeys.remove(m.key);
-            if (!isChecked) keyEdgeMetricKeys.remove(m.key);
-            if (keyEdgeMetricKeys.isEmpty()) resetKeyEdgeMetricsForSelectedStats();
-            updateMetricPickerLabel();
-            refreshCurrentResults();
-        });
-        metricChecks.put(m.key, cb);
-        return cb;
-    }
 
-    private void applyMetricPreset(String preset) {
-        String normalized = normalizePresetKey(preset);
-        showAllResultsStats = false;
-        activeResultsStatCategory = "all";
-        applyMetricsForRoleAndPreset(allowedMetricRoleForCurrentContext(), normalized, true);
-        refreshCurrentResults();
-        refreshRankingsIfActive();
-    }
 
     private void syncMetricChecks() {
         updatingMetricChecks = true;
@@ -5877,49 +5405,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
             }
         });
 
-        teamSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                if (position >= 0 && position < allTeams.size()) {
-                    selectedTeam = allTeams.get(position);
-                    if (teamMode) {
-                        buildTeamChips();
-                        renderSelectionPreview();
-                        statusView.setText(statusTextForMode());
-                        refreshAfterPrimarySelection();
-                    }
-                }
-            }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
-        });
-
-        compareTeamSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                if (position >= 0 && position < allTeams.size()) {
-                    compareTeam = allTeams.get(position);
-                    buildTeamChips();
-                    updateTeamPickerButtons();
-                    if (teamMode && headToHeadMode) { renderComparePreview(); refreshHeadToHeadIfReady(); }
-                }
-            }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
-        });
-
-        seasonSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                try { selectedSeasonValue = Integer.parseInt(String.valueOf(parent.getItemAtPosition(position))); refreshSeasonChips(); } catch (Exception ignored) {}
-            }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
-        });
-
-        rankMetricSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                selectedRankMetricPosition = position <= 0 ? -1 : position - 1;
-                refreshRankMetricChips();
-                refreshRankingsIfActive();
-            }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
-        });
-
         metricPickerButton.setOnClickListener(v -> { if (rankingsModeActive) showRankMetricPickerDialog(); else showMetricPicker(); });
         if (rankMetricPickerButton != null) rankMetricPickerButton.setOnClickListener(v -> showRankMetricPickerDialog());
         if (compareButton != null) compareButton.setOnClickListener(v -> compareSelected());
@@ -5935,14 +5420,13 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         teamMode = useTeamMode;
         searchInput.setVisibility(teamMode ? View.GONE : View.VISIBLE);
         suggestionsList.setVisibility(View.GONE);
-        if (teamSpinner != null) teamSpinner.setVisibility(View.GONE);
         if (teamPickerButton != null) teamPickerButton.setVisibility(teamMode ? View.VISIBLE : View.GONE);
         if (teamChipRow != null) teamChipRow.setVisibility(View.GONE);
         buildTeamChips();
         if (metricsManuallyCustomized || "custom".equals(activeComparisonPreset)) constrainSelectedMetricsToPlayerRole("both", true);
         else applyMetricsForRoleAndPreset("both", activeComparisonPreset, false);
         selectedRankMetricPosition = -1;
-        rebuildRankMetricSpinner();
+        rebuildRankMetrics();
         updateMetricPickerLabel();
         rankingsModeActive = wasRankings;
         headToHeadMode = wasHeadToHead;
@@ -5969,28 +5453,9 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     }
 
     private int currentSeason() {
-        return selectedSeasonValue > 0 ? selectedSeasonValue : Calendar.getInstance().get(Calendar.YEAR);
+        return selectedSeasonValue > 0 ? selectedSeasonValue : latestSeason();
     }
 
-    private void setHeadToHeadMode(boolean useHeadToHead) {
-        if (useHeadToHead) {
-            openCreateMatchupPath();
-            return;
-        }
-        activePrimaryTab = TAB_PROFILE;
-        matchupResultMode = false;
-        if (matchupHubBox != null) matchupHubBox.setVisibility(View.GONE);
-        if (homeBox != null) homeBox.setVisibility(View.GONE);
-        if (form != null) form.setVisibility(View.VISIBLE);
-        updateBottomNavSelection();
-        headToHeadMode = false;
-        rankingsModeActive = false;
-        expectedMode = false;
-        updateAnalysisModeButtons();
-        applyHeadToHeadVisibility();
-        updateViewModeButtons();
-        statusView.setText(statusTextForMode());
-    }
 
     private void setExpectedMode() {
         activePrimaryTab = TAB_PROFILE;
@@ -6044,7 +5509,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         int showSecond = headToHeadMode && hasPrimary ? View.VISIBLE : View.GONE;
         if (compareSelectorLabel != null) compareSelectorLabel.setVisibility(showSecond);
         if (compareSearchInput != null) compareSearchInput.setVisibility(showSecond == View.VISIBLE && !teamMode ? View.VISIBLE : View.GONE);
-        if (compareTeamSpinner != null) compareTeamSpinner.setVisibility(View.GONE);
         if (compareTeamPickerButton != null) compareTeamPickerButton.setVisibility(showSecond == View.VISIBLE && teamMode ? View.VISIBLE : View.GONE);
         if (compareTeamChipRow != null) compareTeamChipRow.setVisibility(View.GONE);
         if (compareSuggestionsList != null) compareSuggestionsList.setVisibility(View.GONE);
@@ -6076,7 +5540,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
                 // the big Savant CSV downloads. Failures are silent; the screens fetch on demand
                 // as before.
                 fanout.execute(() -> {
-                    try { fetchCombinedPlayerLeaderboard(Calendar.getInstance().get(Calendar.YEAR)); }
+                    try { fetchCombinedPlayerLeaderboard(latestSeason()); }
                     catch (Exception ignored) {}
                 });
                 // v200: trickle roster headshots onto disk so search/rankings avatars are local.
@@ -6084,14 +5548,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
                 main.post(() -> {
                     allTeams.clear(); allTeams.addAll(loaded.teams);
                     allPlayers.clear(); allPlayers.addAll(loaded.players);
-                    teamAdapter.clear();
-                    compareTeamAdapter.clear();
-                    for (Team t : allTeams) {
-                        teamAdapter.add(t.name);
-                        compareTeamAdapter.add(t.name);
-                    }
-                    teamAdapter.notifyDataSetChanged();
-                    compareTeamAdapter.notifyDataSetChanged();
                     // v176: roster loading should not yank the user out of the screen they are on
                     // or clear an explicit selection made before the network call returned.
                     if (activePrimaryTab == TAB_HOME && selectedTeam == null) compareTeam = null;
@@ -6391,73 +5847,9 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     }
 
 
-    private void renderPremiumPlayerMatchupLoading(Player a, Player b, int season, StatScope scope) {
-        hideProfileSkeleton();
-        if (resultsBox == null || headerBox == null || metricBox == null) return;
-        resultsBox.setVisibility(View.VISIBLE);
-        if (standingsBox != null) standingsBox.setVisibility(View.GONE);
-        headerBox.removeAllViews();
-        metricBox.removeAllViews();
 
-        Team teamA = findTeamByName(a == null ? "" : a.teamAbbr);
-        Team teamB = findTeamByName(b == null ? "" : b.teamAbbr);
-        TeamPalette paletteA = teamA == null ? paletteForAbbr(a == null ? "" : a.teamAbbr) : paletteForTeam(teamA);
-        TeamPalette paletteB = teamB == null ? paletteForAbbr(b == null ? "" : b.teamAbbr) : paletteForTeam(teamB);
-        int colorA = readableTeamColor(paletteA.primary, paletteA.secondary, true);
-        int colorB = readableTeamColor(paletteB.primary, paletteB.secondary, true);
 
-        PremiumMatchupLoadingView loadingView = new PremiumMatchupLoadingView(this, a, b, teamA, teamB, season, scope, colorA, colorB);
-        LinearLayout.LayoutParams heroLp = matchWrap();
-        heroLp.setMargins(0, dp(6), 0, dp(8));
-        headerBox.addView(loadingView, heroLp);
-        metricBox.addView(premiumMatchupLoadingStatusCard("Building player matchup card", "Loading player profiles, selected lens, percentile edge, and spark rails."), matchWrap());
-        focusResultsPanel(false, 0);
-    }
 
-    private void renderPremiumTeamMatchupLoading(Team a, Team b, int season, StatScope scope) {
-        hideProfileSkeleton();
-        if (resultsBox == null || headerBox == null || metricBox == null) return;
-        resultsBox.setVisibility(View.VISIBLE);
-        if (standingsBox != null) standingsBox.setVisibility(View.GONE);
-        headerBox.removeAllViews();
-        metricBox.removeAllViews();
-
-        TeamPalette paletteA = paletteForTeam(a);
-        TeamPalette paletteB = paletteForTeam(b);
-        int colorA = readableTeamColor(paletteA.primary, paletteA.secondary, true);
-        int colorB = readableTeamColor(paletteB.primary, paletteB.secondary, true);
-
-        PremiumMatchupLoadingView loadingView = new PremiumMatchupLoadingView(this, a, b, season, scope, colorA, colorB);
-        LinearLayout.LayoutParams heroLp = matchWrap();
-        heroLp.setMargins(0, dp(6), 0, dp(8));
-        headerBox.addView(loadingView, heroLp);
-        metricBox.addView(premiumMatchupLoadingStatusCard("Building team matchup card", "Loading team offense, pitching, league ranks, and weighted edge."), matchWrap());
-        focusResultsPanel(false, 0);
-    }
-
-    private TextView premiumMatchupLoadingStatusCard(String title, String subtitle) {
-        TextView tv = text(title + "\n" + subtitle, 11, INK, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setSingleLine(false);
-        tv.setMaxLines(3);
-        tv.setLineSpacing(dp(2), 1.0f);
-        tv.setPadding(dp(12), dp(9), dp(12), dp(9));
-        tv.setBackground(roundedGradientStroke(new int[] {
-                Color.argb(210, 5, 10, 18),
-                Color.argb(190, 9, 22, 38),
-                Color.argb(210, 5, 10, 18)
-        }, 18, Color.argb(66, 126, 235, 226), 1));
-        return tv;
-    }
-
-    private void focusResultsPanel(boolean immediate, int offsetDp) {
-        if (mainScroll == null || resultsBox == null) return;
-        mainScroll.post(() -> {
-            int targetY = Math.max(0, resultsBox.getTop() + dp(offsetDp));
-            if (immediate) mainScroll.scrollTo(0, targetY);
-            else mainScroll.smoothScrollTo(0, targetY);
-        });
-    }
 
     private void comparePlayersSideBySide(Player a, Player b, int season) {
         lastComparison = null;
@@ -6653,7 +6045,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         card.addView(eyebrow);
         String statName = metric == null ? "selected stats" : metric.label;
         card.addView(text("Loading " + statName, 22, Color.WHITE, true));
-        TextView sub = text(season + " season · " + (teamMode ? "all MLB teams" : "qualified MLB players"), 12, INK_SOFT, false);
+        TextView sub = text(season + " season · " + (teamMode ? "all MLB teams" : qualificationLabel(season, metric)), 12, INK_SOFT, false);
         sub.setPadding(0, dp(6), 0, dp(10));
         card.addView(sub);
 
@@ -6680,7 +6072,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         generalRankingsMode = true;
         applyHeadToHeadVisibility();
         updateAnalysisModeButtons();
-        rebuildRankMetricSpinner();
+        rebuildRankMetrics();
         updateViewModeButtons();
         resultsBox.setVisibility(View.GONE);
         if (standingsBox != null) standingsBox.setVisibility(View.VISIBLE);
@@ -6723,9 +6115,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         });
     }
 
-    private boolean hasRankingContextSelection(boolean teamRows) {
-        return teamRows ? selectedTeam != null : selectedPlayer != null;
-    }
 
     private void addRankingScopeToggle(LinearLayout card, boolean teamRows) {
         // v144: Rankings is now a global leaderboard surface.
@@ -6733,7 +6122,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     }
 
     private void renderPlayerStandingsAsync(ArrayList<LeaderboardEntry> entries, int season, Metric metric) {
-        ArrayList<LeaderboardEntry> eligible = eligiblePlayerEntries(entries, season, metric);
+        ArrayList<LeaderboardEntry> eligible = qualifiedLeaderboardEntries(entries, season, metric);
         main.post(() -> {
             renderPlayerStandings(eligible, season, metric);
             setBusy(false, null);
@@ -6767,6 +6156,56 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return eligible;
     }
 
+    // v471: Rankings leaderboards use MLB's batting/ERA title rule: 3.1 PA or 1.0 IP per team game.
+    // They used the loose sample floor below (50 PA / 10 IP for the latest season), so an 83-PA
+    // call-up ranked 4th in OPS under a "qualified MLB players" heading. The loose floor still
+    // decides rank/percentile pools on profiles, so part-time players and relievers keep their
+    // percentiles there.
+    private int teamGamesForQualification(int season) {
+        if (season == 2020) return 60;
+        int full = 162;
+        if (season < Calendar.getInstance().get(Calendar.YEAR)) return full;
+        String start = seasonDate(season, "start"), end = seasonDate(season, "end");
+        try {
+            SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+            long startMs = start != null ? f.parse(start).getTime() : 0L;
+            if (startMs <= 0L) {
+                Calendar c = Calendar.getInstance();
+                c.set(season, Calendar.MARCH, 20, 0, 0, 0);
+                startMs = c.getTimeInMillis();
+            }
+            long endMs = end != null ? f.parse(end).getTime() : startMs + 186L * 24L * 60L * 60L * 1000L;
+            long now = System.currentTimeMillis();
+            if (now >= endMs) return full;
+            if (now <= startMs) return 0;
+            double frac = (now - startMs) / (double) (endMs - startMs);
+            return (int) Math.floor(full * frac);
+        } catch (Exception e) {
+            return full;
+        }
+    }
+
+    private ArrayList<LeaderboardEntry> qualifiedLeaderboardEntries(ArrayList<LeaderboardEntry> entries, int season, Metric metric) {
+        ArrayList<LeaderboardEntry> eligible = eligiblePlayerEntries(entries, season, metric);
+        int games = teamGamesForQualification(season);
+        if (games <= 0) return eligible;
+        boolean pitchingMetric = "pitch".equals(metric.side);
+        double minPa = Math.floor(3.1 * games);
+        double minIp = games;
+        ArrayList<LeaderboardEntry> out = new ArrayList<>();
+        for (LeaderboardEntry e : eligible) {
+            if (pitchingMetric ? e.stats.ip >= minIp : e.stats.pa >= minPa) out.add(e);
+        }
+        return out;
+    }
+
+    private String qualificationLabel(int season, Metric metric) {
+        int games = teamGamesForQualification(season);
+        if (games <= 0 || metric == null) return "qualified MLB players";
+        if ("pitch".equals(metric.side)) return "qualified pitchers · " + games + "+ IP";
+        return "qualified hitters · " + (int) Math.floor(3.1 * games) + "+ PA";
+    }
+
     private ArrayList<LeaderboardEntry> eligiblePlayerEntriesUnsorted(ArrayList<LeaderboardEntry> entries, int season, Metric metric) {
         ArrayList<LeaderboardEntry> eligible = new ArrayList<>();
         boolean currentSeasonYear = season == Calendar.getInstance().get(Calendar.YEAR);
@@ -6789,7 +6228,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     private void renderPlayerAllStatsRankingsAsync(int season, ArrayList<Metric> selected) throws Exception {
         ArrayList<AllRankRow> rows = new ArrayList<>();
         for (Metric m : selected) {
-            ArrayList<LeaderboardEntry> entries = eligiblePlayerEntries(fetchLeaderboardForMetric(season, m), season, m);
+            ArrayList<LeaderboardEntry> entries = qualifiedLeaderboardEntries(fetchLeaderboardForMetric(season, m), season, m);
             if (entries.isEmpty()) continue;
             LeaderboardEntry leader = entries.get(0);
             if (generalRankingsMode || selectedPlayer == null) {
@@ -6916,7 +6355,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
             if (t != null) {
                 teamMode = true;
                 selectedTeam = t;
-                if (teamSpinner != null) teamSpinner.setSelection(Math.max(0, allTeams.indexOf(t)));
                 setMode(true);
             }
         } else if (r.playerId > 0) {
@@ -7080,11 +6518,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return Math.round(Math.max(0, Math.min(100, pct))) + "% percentile";
     }
 
-    private String rankPercentileLabel(Integer rank, Integer total, Double pct) {
-        String rankText = rank == null || rank <= 0 ? "Not ranked" : "#" + rank + (total == null || total <= 0 ? "" : " of " + total);
-        String pctText = pct == null ? "" : " · " + percentileLabel(pct);
-        return rankText + pctText;
-    }
 
     private String rankOnlyLabel(Integer rank, Integer total) {
         if (rank == null || rank <= 0) return "Not ranked";
@@ -7102,10 +6535,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return teamContext ? "Team Rank" : "Player Rank";
     }
 
-    private String percentileBigLabel(Double pct) {
-        if (pct == null || Double.isNaN(pct)) return "—";
-        return Math.round(Math.max(0, Math.min(100, pct))) + "%";
-    }
 
     /** v30: Returns a tier label from a percentile value. */
     private String percentileTierLabel(Double pct) {
@@ -7129,13 +6558,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return "League " + percentileTierLabel(pct) + " · " + rounded + "%";
     }
 
-    private boolean isLowerGoodMetric(Metric m) {
-        return m != null && m.higherGood != null && !m.higherGood;
-    }
 
-    private boolean isHigherGoodMetric(Metric m) {
-        return m != null && m.higherGood != null && m.higherGood;
-    }
 
     private HashMap<String, Double> valuePercentileMapForPlayerEntries(ArrayList<LeaderboardEntry> entries, int season, Stats stats, ArrayList<Metric> metricList) {
         HashMap<String, Double> out = new HashMap<>();
@@ -7476,14 +6899,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return "Showing " + pairs + " xStat " + (pairs == 1 ? "pair" : "pairs") + " in this lens.";
     }
 
-    private void addPlayerLensSummaryCard(LinearLayout card, Comparison c, TeamPalette palette) {
-        if (card == null || c == null || c.isTeam) return;
-        ArrayList<Metric> lensMetrics = scorableLensMetricsForProfile(c);
-        PlayerLensSummaryView lensCard = new PlayerLensSummaryView(this, c, lensMetrics, palette);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(108));
-        lp.setMargins(0, dp(10), 0, 0);
-        card.addView(lensCard, lp);
-    }
 
 
     private LinearLayout heroMetricGrid(Comparison c, String[] keys, TeamPalette palette) {
@@ -7799,11 +7214,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return null;
     }
 
-    private boolean hasExpectedPairValue(Comparison c, Metric m) {
-        if (c == null || m == null || c.seasonStats == null) return false;
-        String expectedKey = expectedMetricKeyForActual(m.key);
-        return expectedKey != null && c.seasonStats.get(m.key) != null && c.seasonStats.get(expectedKey) != null;
-    }
 
     private String shortMetricCardLabel(Metric m) {
         if (m == null || m.label == null) return "STAT";
@@ -8071,13 +7481,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return goodDirection > 0 ? eased : -eased;
     }
 
-    private String leagueDeltaLabel(Double value, Double league, Metric m) {
-        if (value == null || league == null || m == null || Double.isNaN(value) || Double.isNaN(league)) return "";
-        Double signedEdge = signedLeagueEdge(value, league, m);
-        Double raw = value - league;
-        if (signedEdge == null || Math.abs(signedEdge) < 0.035d) return "even vs avg";
-        return signedFormat(raw, m) + " vs avg · " + (signedEdge > 0 ? "better" : "below");
-    }
 
     private int profilePositiveColor() { return Color.rgb(78, 229, 235); }
     private int profileNegativeColor() { return Color.rgb(255, 135, 112); }
@@ -8213,142 +7616,10 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         }
     }
 
-    private void addProfileCategoryBrowser(Comparison c, ArrayList<Metric> rowMetrics) {
-        if (c == null || rowMetrics == null || rowMetrics.size() < 4) return;
-        String[] cats = categoryKeysForRole(c.isTeam ? "both" : allowedMetricRoleForCurrentContext());
-        if (!hasKey(cats, activeResultsStatCategory)) activeResultsStatCategory = "all";
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(0, dp(2), 0, dp(5));
-        TextView label = text("Stat tabs", 12, INK_DIM, true);
-        header.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        int matching = 0;
-        for (Metric m : rowMetrics) if (metricMatchesCategory(m, activeResultsStatCategory)) matching++;
-        TextView status = text(("all".equals(activeResultsStatCategory) ? "Selected" : categoryLabel(activeResultsStatCategory)) + " · " + matching + " stats", 11, EYEBROW, false);
-        header.addView(status);
-        metricBox.addView(header, matchWrap());
 
-        LinearLayout chipRow = new LinearLayout(this);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (String cat : cats) {
-            TextView chip = profileCategoryChip(cat);
-            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(-2, -2);
-            chipLp.setMargins(0, 0, dp(7), 0);
-            chipRow.addView(chip, chipLp);
-        }
-        LinearLayout.LayoutParams tabsLp = matchWrap();
-        tabsLp.setMargins(0, 0, 0, dp(8));
-        metricBox.addView(horizontalChipScroller(chipRow), tabsLp);
-    }
 
-    private TextView profileCategoryChip(String key) {
-        boolean active = key.equals(activeResultsStatCategory);
-        TextView tv = text(categoryLabel(key), 12, active ? Color.rgb(7, 18, 28) : INK, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setSingleLine(true);
-        tv.setPadding(dp(12), dp(8), dp(12), dp(8));
-        if (active) tv.setBackground(roundedGradientStroke(new int[] { Color.rgb(255, 243, 140), Color.rgb(88, 210, 232) }, 999, Color.argb(170, 255, 255, 255), 1));
-        else tv.setBackground(roundedStroke(Color.argb(24, 255, 255, 255), Color.argb(58, 255, 255, 255), 999, 1));
-        tv.setOnClickListener(v -> {
-            int keepY = mainScroll == null ? 0 : mainScroll.getScrollY();
-            activeResultsStatCategory = key;
-            suppressNextAutoScroll = true;
-            if (lastComparison != null) renderComparison(lastComparison);
-            if (mainScroll != null) mainScroll.post(() -> mainScroll.scrollTo(0, keepY));
-        });
-        return tv;
-    }
 
-    private void addTeamProfileSnapshot(LinearLayout card, Comparison c, TeamPalette palette) {
-        if (card == null || c == null || !c.isTeam || c.seasonStats == null) return;
-        LinearLayout shell = new LinearLayout(this);
-        shell.setOrientation(LinearLayout.VERTICAL);
-        shell.setPadding(dp(12), dp(12), dp(12), dp(12));
-        shell.setBackground(roundedGradientStroke(new int[] {
-                Color.rgb(6, 12, 22),
-                mixColor(readableTeamColor(palette.primary, palette.secondary, true), Color.rgb(7, 14, 24), 0.88f),
-                Color.rgb(5, 10, 18)
-        }, 22, Color.argb(72, 126, 235, 226), 1));
-        LinearLayout.LayoutParams shellLp = matchWrap();
-        shellLp.setMargins(0, dp(10), 0, 0);
-        card.addView(shell, shellLp);
-
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text("KEY TEAM STATS", 11, Color.rgb(126, 235, 226), true);
-        title.setLetterSpacing(0.12f);
-        head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView season = text(c.season + " SEASON", 10, Color.rgb(126, 235, 226), true);
-        season.setLetterSpacing(0.08f);
-        head.addView(season);
-        shell.addView(head, matchWrap());
-
-        String[] keys = { "teamERA", "teamPitchKPct", "teamPitchBBPct", "teamRunDiff", "teamOPS" };
-        for (String key : keys) {
-            Metric m = findMetricByKey(key);
-            if (m == null || c.seasonStats.get(key) == null) continue;
-            shell.addView(teamSnapshotRow(c, m, palette));
-        }
-    }
-
-    private View teamSnapshotRow(Comparison c, Metric m, TeamPalette palette) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(9), dp(8), dp(9), dp(8));
-        row.setBackground(roundedStroke(Color.argb(18, 255, 255, 255), Color.argb(48, 190, 214, 236), 16, 1));
-        LinearLayout.LayoutParams lp = matchWrap();
-        lp.setMargins(0, dp(7), 0, 0);
-        row.setLayoutParams(lp);
-
-        TextView icon = text(snapshotIconForMetric(m), 11, Color.rgb(126, 235, 226), true);
-        icon.setGravity(Gravity.CENTER);
-        icon.setBackground(roundedStroke(Color.argb(26, 126, 235, 226), Color.argb(84, 126, 235, 226), 19, 1));
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(38), dp(38));
-        iconLp.setMargins(0, 0, dp(10), 0);
-        row.addView(icon, iconLp);
-
-        LinearLayout copy = new LinearLayout(this);
-        copy.setOrientation(LinearLayout.VERTICAL);
-        copy.addView(text(m.label, 14, Color.WHITE, true));
-        String desc = metricDescription(m.key);
-        if (desc == null || desc.trim().isEmpty()) desc = m.group;
-        copy.addView(text(desc, 11, INK_DIM, false));
-        row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
-
-        LinearLayout valueCol = new LinearLayout(this);
-        valueCol.setOrientation(LinearLayout.VERTICAL);
-        valueCol.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
-        valueCol.addView(text(format(c.seasonStats.get(m.key), m), 15, Color.WHITE, true));
-        Integer rank = c.rank == null ? null : c.rank.get(m.key);
-        Integer total = c.rankTotal == null ? null : c.rankTotal.get(m.key);
-        String rankText = rank == null ? "—" : displayRankLabel(rank, total, true);
-        TextView rankTv = text(rankText, 12, Color.rgb(88, 210, 232), true);
-        rankTv.setGravity(Gravity.RIGHT);
-        valueCol.addView(rankTv);
-        row.addView(valueCol);
-
-        TextView arrow = text("›", 20, INK_DIM, false);
-        arrow.setPadding(dp(8), 0, 0, 0);
-        row.addView(arrow);
-        row.setClickable(true);
-        row.setForeground(ripple(false));
-        row.setOnClickListener(v -> showMetricGlossary(m));
-        return row;
-    }
-
-    private String snapshotIconForMetric(Metric m) {
-        if (m == null) return "•";
-        if (m.key.contains("KPct")) return "K%";
-        if (m.key.contains("BBPct")) return "BB%";
-        if (m.key.contains("RunDiff")) return "+/-";
-        if (m.key.contains("OPS")) return "OPS";
-        if (m.key.contains("ERA")) return "ERA";
-        return m.label.length() <= 4 ? m.label : "•";
-    }
 
     private void addBaseballCardSummary(LinearLayout card, Comparison c, TeamPalette palette) {
         LinearLayout shell = new LinearLayout(this);
@@ -8409,7 +7680,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     }
 
     private void addRecentWindowsSummary(LinearLayout parent, Comparison c, TeamPalette palette) {
-        if (c == null || c.isTeam || c.season != Calendar.getInstance().get(Calendar.YEAR) || c.recentWindows == null || c.recentWindows.isEmpty()) return;
+        if (c == null || c.isTeam || c.season != latestSeason() || c.recentWindows == null || c.recentWindows.isEmpty()) return;
         Metric[] cols = recentWindowMetricsForCard(c);
         if (cols.length == 0) return;
 
@@ -8550,81 +7821,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         renderComparison(c);
     }
 
-    private boolean renderExpectedActualRow(Comparison c, String actualKey, String expectedKey, String label, TeamPalette palette) {
-        Metric actualMetric = metricByKey(actualKey);
-        Metric expectedMetric = metricByKey(expectedKey);
-        Double actual = c.seasonStats.get(actualKey);
-        Double expected = c.seasonStats.get(expectedKey);
-        if (actual == null && expected == null) return false;
-        Double gap = diff(actual, expected);
-        Double actualPct = c.percentile == null ? null : c.percentile.get(actualKey);
-        Double expectedPct = c.percentile == null ? null : c.percentile.get(expectedKey);
 
-        LinearLayout row = verticalCard(18, null);
-        row.setPadding(dp(14), dp(12), dp(14), dp(13));
-        int rowAccent = boostNeonColor(readableTeamColor(palette.primary, palette.secondary, true), 1.12f, 1.05f);
-        row.setBackground(roundedGradientStroke(new int[] {
-                Color.rgb(4, 8, 15),
-                mixColor(rowAccent, Color.rgb(6, 10, 18), 0.90f),
-                Color.rgb(5, 10, 18)
-        }, 22, Color.argb(78, Color.red(rowAccent), Color.green(rowAccent), Color.blue(rowAccent)), 1));
-        LinearLayout.LayoutParams rowLp = matchWrap();
-        rowLp.setMargins(0, dp(7), 0, 0);
-        metricBox.addView(row, rowLp);
-
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout titleCol = new LinearLayout(this);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
-        titleCol.addView(text(label, 16, INK, true));
-        titleCol.addView(text(actualMetric.label + " vs " + expectedMetric.label, 11, MUTED, false));
-        top.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView gapBadge = text(expectedPerformanceLabel(actual, expected, actualMetric), 11, Color.WHITE, true);
-        gapBadge.setGravity(Gravity.CENTER);
-        gapBadge.setPadding(dp(9), dp(5), dp(9), dp(5));
-        int gapColor = gap == null || Math.abs(gap) < 0.000001 ? Color.rgb(70, 88, 125) : (gap > 0 ? palette.primary : palette.secondary);
-        gapBadge.setBackground(roundedGradient(new int[] { gapColor, softColor(gapColor, 0.10f) }, 14));
-        top.addView(gapBadge);
-        row.addView(top);
-
-        ExpectedActualBarView bar = new ExpectedActualBarView(this, actualMetric, actual, expected, actualPct, expectedPct, palette);
-        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(-1, dp(54));
-        barLp.setMargins(0, dp(7), 0, 0);
-        row.addView(bar, barLp);
-
-        LinearLayout values = new LinearLayout(this);
-        values.setOrientation(LinearLayout.HORIZONTAL);
-        values.setPadding(0, dp(5), 0, 0);
-        values.addView(statValueColumn("Actual", format(actual, actualMetric), actualPct == null ? "Observed" : percentileBigLabel(actualPct) + " percentile", palette.primary, true), weightLp());
-        values.addView(statValueColumn("Expected", format(expected, expectedMetric), expectedPct == null ? "xStat" : percentileBigLabel(expectedPct) + " percentile", palette.secondary, false), weightLp());
-        values.addView(statValueColumn("Gap", gap == null ? "—" : signedFormat(gap, actualMetric), gap == null ? "Actual - expected" : (gap > 0 ? "Over expected" : (gap < 0 ? "Under expected" : "Even")), Color.rgb(70, 88, 125), false), weightLp());
-        row.addView(values);
-        return true;
-    }
-
-    private boolean renderLuckExplainerRow(Comparison c, TeamPalette palette) {
-        Double luck = c.seasonStats.get("luck");
-        if (luck == null) return false;
-        Metric m = metricByKey("luck");
-        LinearLayout row = verticalCard(18, null);
-        row.setPadding(dp(12), dp(10), dp(12), dp(10));
-        row.setBackground(roundedStroke(Color.WHITE, softColor(palette.primary, 0.70f), 18, 1));
-        LinearLayout.LayoutParams rowLp = matchWrap();
-        rowLp.setMargins(0, dp(7), 0, 0);
-        metricBox.addView(row, rowLp);
-        row.addView(text("Luck index", 16, INK, true));
-        TextView detail = text("wOBA - xwOBA. Positive means results are running ahead of expected quality of contact; negative means results are lagging expected quality.", 11, MUTED, false);
-        detail.setPadding(0, dp(3), 0, dp(6));
-        row.addView(detail);
-        LinearLayout values = new LinearLayout(this);
-        values.setOrientation(LinearLayout.HORIZONTAL);
-        values.addView(statValueColumn("wOBA", format(c.seasonStats.get("wOBA"), metricByKey("wOBA")), "Actual", palette.primary, true), weightLp());
-        values.addView(statValueColumn("xwOBA", format(c.seasonStats.get("xwOBA"), metricByKey("xwOBA")), "Expected", palette.secondary, false), weightLp());
-        values.addView(statValueColumn("Luck", signedFormat(luck, m), luck > 0 ? "Lucky" : (luck < 0 ? "Unlucky" : "Neutral"), Color.rgb(70, 88, 125), false), weightLp());
-        row.addView(values);
-        return true;
-    }
 
 
 
@@ -8691,85 +7888,8 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         else scrollToResultsTop();
     }
 
-    private void addHeadToHeadCategoryBrowser(HeadToHeadComparison h, ArrayList<Metric> rowMetrics) {
-        if (h == null || rowMetrics == null || rowMetrics.size() < 4) return;
-        String[] cats = categoryKeysForRole(h.isTeam ? "both" : roleForScope(h.scope));
-        if (!hasKey(cats, activeResultsStatCategory)) activeResultsStatCategory = "all";
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(0, dp(2), 0, dp(5));
-        TextView label = text("Stat tabs", 12, INK_DIM, true);
-        header.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        int matching = 0;
-        for (Metric m : rowMetrics) if (metricMatchesCategory(m, activeResultsStatCategory)) matching++;
-        TextView status = text(("all".equals(activeResultsStatCategory) ? "Selected" : categoryLabel(activeResultsStatCategory)) + " · " + matching + " stats", 11, Color.rgb(129, 147, 174), false);
-        header.addView(status);
-        metricBox.addView(header, matchWrap());
 
-        LinearLayout chipRow = new LinearLayout(this);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (String cat : cats) {
-            TextView chip = headToHeadCategoryChip(cat);
-            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(-2, -2);
-            chipLp.setMargins(0, 0, dp(7), 0);
-            chipRow.addView(chip, chipLp);
-        }
-        LinearLayout.LayoutParams tabsLp = matchWrap();
-        tabsLp.setMargins(0, 0, 0, dp(8));
-        metricBox.addView(horizontalChipScroller(chipRow), tabsLp);
-    }
-
-    private TextView headToHeadCategoryChip(String key) {
-        boolean active = key.equals(activeResultsStatCategory);
-        TextView tv = text(categoryLabel(key), 12, active ? Color.rgb(7, 18, 28) : INK, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setSingleLine(true);
-        tv.setPadding(dp(12), dp(8), dp(12), dp(8));
-        if (active) {
-            tv.setBackground(roundedGradientStroke(new int[] { Color.rgb(255, 243, 140), Color.rgb(88, 210, 232) }, 999, Color.argb(180, 255, 255, 255), 1));
-        } else {
-            tv.setBackground(roundedStroke(Color.argb(28, 255, 255, 255), Color.argb(62, 255, 255, 255), 999, 1));
-        }
-        tv.setOnClickListener(v -> {
-            int keepY = mainScroll == null ? 0 : mainScroll.getScrollY();
-            activeResultsStatCategory = key;
-            suppressNextAutoScroll = true;
-            if (lastHeadToHead != null) renderHeadToHead(lastHeadToHead);
-            if (mainScroll != null) mainScroll.post(() -> mainScroll.scrollTo(0, keepY));
-        });
-        return tv;
-    }
-
-    private View headToHeadSideTile(HeadToHeadComparison h, boolean leftSide, TeamPalette palette) {
-        LinearLayout tile = new LinearLayout(this);
-        tile.setOrientation(LinearLayout.HORIZONTAL);
-        tile.setGravity(Gravity.CENTER_VERTICAL);
-        tile.setPadding(dp(9), dp(9), dp(9), dp(9));
-        tile.setBackground(roundedStroke(Color.WHITE, softColor(palette.primary, 0.55f), 18, 1));
-        if (h.isTeam) {
-            View logo = teamLogoView(leftSide ? h.teamA : h.teamB, 44);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(44), dp(44));
-            lp.setMargins(0, 0, dp(8), 0);
-            tile.addView(logo, lp);
-        } else {
-            ImageView img = new ImageView(this);
-            img.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            img.setAdjustViewBounds(true);
-            img.setBackground(roundedStroke(INK, LINE, 18, 1));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(44), dp(44));
-            lp.setMargins(0, 0, dp(8), 0);
-            tile.addView(img, lp);
-            loadPlayerImage(leftSide ? h.idA : h.idB, img);
-        }
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.addView(text(leftSide ? h.nameA : h.nameB, 14, INK, true));
-        col.addView(text(leftSide ? h.metaA : h.metaB, 10, MUTED, false));
-        tile.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
-        return tile;
-    }
 
     private View headToHeadLegend(HeadToHeadComparison h, TeamPalette paletteA, TeamPalette paletteB) {
         LinearLayout legend = new LinearLayout(this);
@@ -9682,15 +8802,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
             canvas.restoreToCount(save);
         }
 
-        private void drawBitmapCenterCrop(Canvas canvas, Bitmap bitmap, RectF box) {
-            if (bitmap == null || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) return;
-            float bw = bitmap.getWidth(), bh = bitmap.getHeight();
-            float scale = Math.max(box.width() / bw, box.height() / bh);
-            float dw = bw * scale, dh = bh * scale;
-            Rect src = new Rect(0, 0, bitmap.getWidth(), bitmap.getHeight());
-            RectF dst = new RectF(box.centerX() - dw / 2f, box.centerY() - dh / 2f, box.centerX() + dw / 2f, box.centerY() + dh / 2f);
-            canvas.drawBitmap(bitmap, src, dst, paintForBitmap());
-        }
 
         private void drawBitmapFitInside(Canvas canvas, Bitmap bitmap, RectF box, float fill) {
             if (bitmap == null || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) return;
@@ -9849,71 +8960,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
             drawElectricStar(canvas, anchorX + dir * dp(5.2f), anchorY, Color.WHITE, dp(5.0f), 0.40f);
         }
 
-        private void drawVsEnergyHalo(Canvas canvas, float cx, float cy, float r, int leftColor, int rightColor) {
-            paint.setStyle(Paint.Style.FILL);
-            paint.setShader(new RadialGradient(cx, cy, r * 3.08f,
-                    new int[] {
-                            Color.argb(62, 255, 255, 255),
-                            Color.argb(44, 255, 255, 255),
-                            Color.TRANSPARENT
-                    }, new float[] {0f, 0.34f, 1f}, Shader.TileMode.CLAMP));
-            canvas.drawCircle(cx, cy, r * 2.86f, paint);
-            paint.setShader(null);
-
-            paint.setShader(new RadialGradient(cx, cy, r * 1.92f,
-                    new int[] {
-                            Color.argb(24, Color.red(leftColor), Color.green(leftColor), Color.blue(leftColor)),
-                            Color.argb(18, 255, 255, 255),
-                            Color.TRANSPARENT
-                    }, new float[] {0f, 0.56f, 1f}, Shader.TileMode.CLAMP));
-            canvas.drawCircle(cx, cy, r * 1.82f, paint);
-            paint.setShader(null);
-
-            // Denser, more asymmetrical crackling halo around the VS orb.
-            float[][] bursts = new float[][] {
-                    { -1.02f, -0.92f, -1.56f, -1.22f, 0f },
-                    { -1.34f, -0.36f, -1.88f, -0.52f, 0f },
-                    { -1.36f,  0.18f, -1.90f,  0.06f, 0f },
-                    { -1.06f,  0.74f, -1.56f,  1.06f, 0f },
-                    { -0.42f,  1.06f, -0.76f,  1.52f, 0f },
-                    {  1.00f, -0.92f,  1.54f, -1.22f, 1f },
-                    {  1.34f, -0.34f,  1.90f, -0.48f, 1f },
-                    {  1.36f,  0.20f,  1.92f,  0.08f, 1f },
-                    {  1.08f,  0.74f,  1.58f,  1.08f, 1f },
-                    {  0.42f,  1.06f,  0.78f,  1.52f, 1f },
-                    { -0.20f, -1.08f, -0.46f, -1.54f, 0f },
-                    {  0.20f, -1.10f,  0.48f, -1.56f, 1f }
-            };
-            for (float[] b : bursts) {
-                boolean right = b[4] > 0.5f;
-                int c = right ? rightColor : leftColor;
-                float x1 = cx + b[0] * r;
-                float y1 = cy + b[1] * r;
-                float x2 = cx + b[2] * r;
-                float y2 = cy + b[3] * r;
-                drawElectricBolt(canvas, x1, y1, x2, y2, c, dp(1.02f), 5, dp(1.02f), 186);
-                drawElectricStar(canvas, x2, y2, c, dp(4.4f), 0.46f);
-            }
-
-            // Local crackle ring hugging the orb itself.
-            float[][] inner = new float[][] {
-                    { -1.02f, -0.42f, -0.68f, -0.78f, 0f },
-                    { -1.08f,  0.08f, -0.70f,  0.42f, 0f },
-                    { -0.54f,  1.00f, -0.20f,  1.26f, 0f },
-                    {  1.02f, -0.40f,  0.68f, -0.76f, 1f },
-                    {  1.08f,  0.08f,  0.70f,  0.42f, 1f },
-                    {  0.54f,  1.00f,  0.20f,  1.26f, 1f }
-            };
-            for (float[] b : inner) {
-                boolean right = b[4] > 0.5f;
-                int c = right ? rightColor : leftColor;
-                drawElectricBolt(canvas, cx + b[0] * r, cy + b[1] * r, cx + b[2] * r, cy + b[3] * r, c, dp(0.90f), 4, dp(0.92f), 162);
-            }
-
-            drawElectricBolt(canvas, cx - r * 0.46f, cy - r * 1.00f, cx, cy - r * 1.44f, leftColor, dp(0.96f), 4, dp(0.96f), 150);
-            drawElectricBolt(canvas, cx + r * 0.46f, cy - r * 1.00f, cx, cy - r * 1.44f, rightColor, dp(0.96f), 4, dp(0.96f), 150);
-            drawElectricStar(canvas, cx, cy - r * 1.44f, Color.WHITE, dp(5.8f), 0.62f);
-        }
 
         private void drawVsBadge(Canvas canvas, float cx, float cy, float r) {
             int leftColor = boostNeonColor(readableTeamColor(paletteA.primary, paletteA.secondary, true), 1.30f, 1.16f);
@@ -10237,161 +9283,11 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
             drawText(canvas, txt, x, y, fitted, color, bold, align, letterSpacing);
         }
 
-        private boolean isBullpenCategoryMetric(Metric m) {
-            return m != null && ("bpQualityScore".equals(m.key) || "bpFreshnessScore".equals(m.key));
-        }
 
-        private void drawBullpenGroupedShareMetric(Canvas canvas, Metric m, RectF panel, float top, float bottom) {
-            Double a = h.statsA.get(m.key), b = h.statsB.get(m.key);
-            StatEdgeResult edge = statEdgeForMetric(h, m);
-            if (edge != null && edge.contextOnly) {
-                drawContextShareMetric(canvas, m, panel, top, bottom, a, b);
-                return;
-            }
-            int winner = edge == null ? 0 : (edge.visualWinner != 0 ? edge.visualWinner : edge.winner);
-            int aBase = battleTeamColor(paletteA, paletteB, true);
-            int bBase = battleTeamColor(paletteB, paletteA, false);
-            int aStrong = boostNeonColor(aBase, 1.58f, 1.18f);
-            int bStrong = boostNeonColor(bBase, 1.58f, 1.18f);
-            int aColor = mixColor(ensureReadableColor(boostNeonColor(aBase, 1.16f, 1.05f), 168), INK, 0.07f);
-            int bColor = mixColor(ensureReadableColor(boostNeonColor(bBase, 1.16f, 1.05f), 168), INK, 0.07f);
 
-            float rowH = bottom - top;
-            float leftX = panel.left + dp(22);
-            float rightX = panel.right - dp(22);
-            float cX = panel.centerX();
 
-            float valueSize = dp(20);
-            float labelSize = dp(11);
-            float valueY = top + rowH * 0.30f;
-            float labelY = top + rowH * 0.28f;
-            float railY = top + rowH * 0.53f;
-            float sub1Y = top + rowH * 0.73f;
-            float sub2Y = top + rowH * 0.87f;
 
-            paint.setShadowLayer(dp(4), 0, 0, Color.argb(104, 0, 0, 0));
-            drawText(canvas, shareFormat(a, m), leftX, centeredTextBaseline(valueY, valueSize, true), valueSize, winner < 0 ? aStrong : aColor, true, Paint.Align.LEFT, 0.00f);
-            drawText(canvas, shareFormat(b, m), rightX, centeredTextBaseline(valueY, valueSize, true), valueSize, winner > 0 ? bStrong : bColor, true, Paint.Align.RIGHT, 0.00f);
-            paint.clearShadowLayer();
 
-            drawText(canvas, m.label, cX, centeredTextBaseline(labelY, labelSize, true), labelSize, INK, true, Paint.Align.CENTER, 0.10f);
-
-            float railLeft = panel.left + dp(126);
-            float railRight = panel.right - dp(126);
-            drawBullpenCategoryRail(canvas, railLeft, railRight, railY, winner, aStrong, bStrong, edge);
-
-            String[] leftLines = bullpenCategorySubLines(m.key, h.statsA);
-            String[] rightLines = bullpenCategorySubLines(m.key, h.statsB);
-            drawTextFit(canvas, leftLines[0], leftX, sub1Y, dp(190), dp(7.4f), INK_SOFT, true, Paint.Align.LEFT, 0.02f);
-            drawTextFit(canvas, leftLines[1], leftX, sub2Y, dp(190), dp(7.2f), Color.rgb(150, 168, 194), true, Paint.Align.LEFT, 0.02f);
-            drawTextFit(canvas, rightLines[0], rightX, sub1Y, dp(190), dp(7.4f), INK_SOFT, true, Paint.Align.RIGHT, 0.02f);
-            drawTextFit(canvas, rightLines[1], rightX, sub2Y, dp(190), dp(7.2f), Color.rgb(150, 168, 194), true, Paint.Align.RIGHT, 0.02f);
-        }
-
-        private void drawBullpenCategoryRail(Canvas canvas, float railLeft, float railRight, float railY, int winner, int aStrong, int bStrong, StatEdgeResult edge) {
-            float cX = (railLeft + railRight) / 2f;
-            float half = Math.max(dp(34), (railRight - railLeft) / 2f);
-
-            strokePaint.setStyle(Paint.Style.STROKE);
-            strokePaint.setStrokeCap(Paint.Cap.ROUND);
-            strokePaint.setStrokeWidth(dp(4.8f));
-            strokePaint.setShader(new LinearGradient(railLeft, railY, railRight, railY,
-                    new int[] {
-                            Color.argb(0, Color.red(aStrong), Color.green(aStrong), Color.blue(aStrong)),
-                            Color.argb(74, Color.red(aStrong), Color.green(aStrong), Color.blue(aStrong)),
-                            Color.argb(154, 244, 249, 255),
-                            Color.argb(74, Color.red(bStrong), Color.green(bStrong), Color.blue(bStrong)),
-                            Color.argb(0, Color.red(bStrong), Color.green(bStrong), Color.blue(bStrong))
-                    },
-                    new float[] {0f, .24f, .50f, .76f, 1f}, Shader.TileMode.CLAMP));
-            canvas.drawLine(railLeft, railY, railRight, railY, strokePaint);
-
-            int direction = winner < 0 ? -1 : (winner > 0 ? 1 : 0);
-            int sparkColor = direction < 0 ? aStrong : bStrong;
-            float edgeNorm = edge == null ? 0f : (float)Math.max(0d, Math.min(1d, edge.visualStrength));
-            float sparkStrength = edge == null ? 0f : (float)Math.max(0d, Math.min(1d, edge.glowStrength));
-            float sparkX = cX + direction * Math.max(dp(20), half - dp(5)) * edgeNorm;
-            sparkX = Math.max(railLeft + dp(4), Math.min(railRight - dp(4), sparkX));
-
-            strokePaint.setShader(null);
-            strokePaint.setStrokeWidth(dp(1.4f));
-            strokePaint.setColor(Color.argb(178, 235, 242, 250));
-            canvas.drawLine(cX, railY - dp(12), cX, railY + dp(12), strokePaint);
-
-            if (winner != 0) {
-                strokePaint.setStrokeWidth(dp(5.8f));
-                strokePaint.setShader(new LinearGradient(cX, railY, sparkX, railY,
-                        new int[] {
-                                Color.argb(96, Color.red(sparkColor), Color.green(sparkColor), Color.blue(sparkColor)),
-                                Color.argb(178, Color.red(sparkColor), Color.green(sparkColor), Color.blue(sparkColor)),
-                                Color.argb(226, Color.red(sparkColor), Color.green(sparkColor), Color.blue(sparkColor))
-                        },
-                        new float[] {0f, .55f, 1f}, Shader.TileMode.CLAMP));
-                strokePaint.setShadowLayer(dp(4.4f), 0, 0, Color.argb(92, Color.red(sparkColor), Color.green(sparkColor), Color.blue(sparkColor)));
-                canvas.drawLine(cX, railY, sparkX, railY, strokePaint);
-                strokePaint.clearShadowLayer();
-                strokePaint.setShader(null);
-                drawElectricStar(canvas, sparkX, railY, sparkColor, dp(10.0f), Math.max(0.42f, sparkStrength));
-            }
-            strokePaint.setShader(null);
-            strokePaint.setStrokeCap(Paint.Cap.BUTT);
-        }
-
-        private String[] bullpenCategorySubLines(String key, Stats st) {
-            if (st == null) return new String[] { "—", "—" };
-            if ("bpQualityScore".equals(key)) {
-                return new String[] {
-                        "ERA " + fmtStat(st.get("bpERA"), 2) + " · WHIP " + fmtStat(st.get("bpWHIP"), 2),
-                        "K-BB " + fmtStat(st.get("bpKMinusBB"), 1) + "% · HR/9 " + fmtStat(st.get("bpHR9"), 2)
-                };
-            }
-            return new String[] {
-                    fmtStat(st.get("bpStaffIP"), 1) + " IP last 2 cal d · " + fmtCount(st.get("bpB2B")) + " true B2B",
-                    fmtCount(st.get("bpFreshArms")) + " fresh · " + fmtCount(st.get("bpReadyArms")) + " ready · " + fmtCount(st.get("bpWatchArms")) + " watch"
-            };
-        }
-
-        private void drawContextShareMetric(Canvas canvas, Metric m, RectF panel, float top, float bottom, Double a, Double b) {
-            float rowH = bottom - top;
-            float valueSize = dp(17);
-            float labelSize = dp(10);
-            float valueBaseline = centeredTextBaseline(top + rowH * 0.46f, valueSize, true);
-            float labelBaseline = centeredTextBaseline(top + rowH * 0.40f, labelSize, true);
-            float railY = top + rowH * 0.75f;
-            float innerPad = dp(22);
-            float leftValueX = panel.left + innerPad;
-            float rightValueX = panel.right - innerPad;
-            float railLeft = panel.left + dp(92);
-            float railRight = panel.right - dp(92);
-            float cX = (railLeft + railRight) / 2f;
-
-            int valueColor = INK_SOFT;
-            int labelColor = INK_DIM;
-            drawText(canvas, shareFormat(a, m), leftValueX, valueBaseline, valueSize, valueColor, true, Paint.Align.LEFT, 0.00f);
-            drawText(canvas, shareFormat(b, m), rightValueX, valueBaseline, valueSize, valueColor, true, Paint.Align.RIGHT, 0.00f);
-            drawText(canvas, m.label, cX, labelBaseline, labelSize, labelColor, true, Paint.Align.CENTER, 0.09f);
-            drawShareMiniBadge(canvas, "CTX", Math.min(railRight - dp(21), cX + dp(74)), top + rowH * 0.40f, INK_DIM);
-
-            strokePaint.setStyle(Paint.Style.STROKE);
-            strokePaint.setStrokeCap(Paint.Cap.ROUND);
-            strokePaint.setStrokeWidth(dp(2.4f));
-            strokePaint.setShader(new LinearGradient(railLeft, railY, railRight, railY,
-                    new int[] {
-                            Color.argb(0, 180, 196, 218),
-                            Color.argb(56, 180, 196, 218),
-                            Color.argb(84, 236, 242, 250),
-                            Color.argb(56, 180, 196, 218),
-                            Color.argb(0, 180, 196, 218)
-                    }, new float[] {0f, .22f, .50f, .78f, 1f}, Shader.TileMode.CLAMP));
-            canvas.drawLine(railLeft, railY, railRight, railY, strokePaint);
-            strokePaint.setShader(null);
-            strokePaint.setStrokeCap(Paint.Cap.BUTT);
-        }
-
-        private String fmtStat(Double v, int decimals) {
-            if (v == null || Double.isNaN(v)) return "—";
-            return String.format(Locale.US, "%." + decimals + "f", v);
-        }
 
         private String fmtCount(Double v) {
             if (v == null || Double.isNaN(v)) return "0";
@@ -10668,67 +9564,8 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
                     && colorDistance(palette.secondary, Color.rgb(47, 36, 29)) < 70f;
         }
 
-        private float statRelativeGapNorm(Metric m, Double a, Double b) {
-            if (m == null || a == null || b == null || Double.isNaN(a) || Double.isNaN(b)) return 0f;
-            if (format(a, m).equals(format(b, m))) return 0f;
-            double benchmark = meaningfulGapBenchmark(m);
-            if (benchmark <= 0d) return 0f;
-            double gap = Math.abs(a - b);
-            double dead = statDeadZone(m);
-            if (gap <= dead) return 0f;
-            float raw = (float)Math.min(1d, (gap - dead) / benchmark);
-            // gentle ease-out so moderate but meaningful gaps already read clearly.
-            return 1f - (float)Math.pow(1f - raw, 1.20f);
-        }
 
-        private double statDeadZone(Metric m) {
-            if (m == null) return 0d;
-            if (m.decimals <= 0) return 0.000001d;
-            return 0.5d * Math.pow(10d, -m.decimals);
-        }
 
-        private double meaningfulGapBenchmark(Metric m) {
-            if (m == null || m.key == null) return 0.10d;
-            switch (m.key) {
-                case "avg":
-            case "teamAVG": return 0.045d;
-                case "obp":
-            case "teamOBP": return 0.035d;
-                case "slg":
-            case "teamSLG": return 0.080d;
-                case "ops":
-            case "teamOPS": return 0.075d;
-                case "wOBA":
-            case "teamWOBA": return 0.055d;
-                case "xwOBA":
-            case "teamXWOBA": return 0.065d;
-                case "hr": return 12d;
-                case "rbi":
-            case "teamRBI": return 20d;
-                case "r": return 20d;
-                case "sb":
-            case "teamSB": return 10d;
-                case "bbPct":
-                case "kPct":
-                case "barrelPct":
-                case "hardHitPct": return 5d;
-                case "era":
-            case "teamERA": return 1.35d;
-                case "whip":
-            case "teamWHIP": return 0.38d;
-                case "k9":
-            case "teamK9": return 4.00d;
-                case "bb9":
-            case "teamBB9": return 1.75d;
-                case "kbb":
-            case "teamKBB": return 1.50d;
-                case "ip": return 45d;
-                case "pitchK": return 40d;
-                case "pitchBB": return 12d;
-                case "saves": return 10d;
-                default: return 0.10d;
-            }
-        }
 
         private void drawRailNeonBody(Canvas canvas, float startX, float endX, float y, int color, float intensity, boolean winnerSegment) {
             float len = Math.abs(endX - startX);
@@ -11039,11 +9876,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         }
 
 
-        private String premiumCardLensEyebrow() {
-            if (isBullpenHeroComparison(h)) return "MATCHUP TYPE · BULLPEN";
-            if (isOffenseVsStarterComparison(h)) return "MATCHUP TYPE · OFFENSE VS STARTER";
-            return "LENS · " + matchupLensNameForUi(h).toUpperCase(Locale.US);
-        }
 
         private String premiumCardScoreContextLine() {
             if (isBullpenHeroComparison(h)) return "70% QUALITY · 30% FRESHNESS";
@@ -11225,9 +10057,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return false;
     }
 
-    private int[] countHeadToHeadWins(HeadToHeadComparison h, ArrayList<Metric> metricList) {
-        return scoreSummaryToInts(summarizeHeadToHeadEdges(h, metricList));
-    }
 
     private int[] scoreSummaryToInts(StatScoreSummary summary) {
         if (summary == null || summary.scoredRows <= 0) return new int[] { 0, 0, 0 };
@@ -11873,14 +10702,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return clampDouble(100d - distance * 5.0d, 0d, 100d);
     }
 
-    private boolean bothSidesLowSampleForEdge(HeadToHeadComparison h, Metric m) {
-        if (h == null || m == null || h.isTeam || h.statsA == null || h.statsB == null) return false;
-        double target = targetSampleForMetric(m);
-        if (target <= 0d) return false;
-        double a = sampleSizeForMetric(h.statsA, m);
-        double b = sampleSizeForMetric(h.statsB, m);
-        return a < target * 0.70d && b < target * 0.70d;
-    }
 
     private boolean sideLowSampleForEdge(Stats s, Metric m) {
         if (s == null || m == null) return false;
@@ -12181,188 +11002,12 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         }
     }
 
-    private View sharePlayerTile(HeadToHeadComparison h, boolean left, TeamPalette palette, boolean onDark) {
-        LinearLayout tile = new LinearLayout(this);
-        tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setGravity(left ? Gravity.LEFT : Gravity.RIGHT);
-        tile.setPadding(dp(2), 0, dp(2), 0);
 
-        FrameLayout outer = new FrameLayout(this);
-        outer.setPadding(dp(4), dp(4), dp(4), dp(4));
-        outer.setBackground(roundedGradient(new int[] { palette.primary, softColor(palette.secondary, 0.12f) }, 28));
-        outer.setElevation(dp(3));
 
-        FrameLayout matte = new FrameLayout(this);
-        matte.setPadding(dp(3), dp(3), dp(3), dp(3));
-        matte.setBackground(rounded(Color.argb(248, 255, 255, 255), 24));
-        applyRoundedClip(matte, 24);
-        outer.addView(matte, new FrameLayout.LayoutParams(-1, -1));
 
-        if (h.isTeam) {
-            View logo = teamLogoView(left ? h.teamA : h.teamB, 56);
-            FrameLayout.LayoutParams logoLp = new FrameLayout.LayoutParams(-2, -2);
-            logoLp.gravity = Gravity.CENTER;
-            matte.addView(logo, logoLp);
-        } else {
-            ImageView img = new ImageView(this);
-            img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            img.setAdjustViewBounds(false);
-            img.setBackground(rounded(Color.WHITE, 22));
-            applyRoundedClip(img, 22);
-            matte.addView(img, new FrameLayout.LayoutParams(-1, -1));
-            loadPlayerImage(left ? h.idA : h.idB, img);
-        }
 
-        LinearLayout.LayoutParams frameLp = new LinearLayout.LayoutParams(dp(76), dp(76));
-        frameLp.gravity = left ? Gravity.LEFT : Gravity.RIGHT;
-        tile.addView(outer, frameLp);
 
-        int nameColor = onDark ? Color.WHITE : INK;
-        int metaColor = onDark ? INK : FAINT;
-        TextView name = text(twoLineName(left ? h.nameA : h.nameB), 16, nameColor, true);
-        name.setPadding(0, dp(8), 0, 0);
-        name.setGravity(left ? Gravity.LEFT : Gravity.RIGHT);
-        name.setMaxLines(2);
-        tile.addView(name, matchWrap());
-        TextView meta = text(left ? h.metaA : h.metaB, 10, metaColor, false);
-        meta.setGravity(left ? Gravity.LEFT : Gravity.RIGHT);
-        meta.setPadding(0, dp(3), 0, 0);
-        tile.addView(meta, matchWrap());
-        return tile;
-    }
 
-    private String twoLineName(String name) {
-        String s = safe(name).trim();
-        String[] parts = s.split("\\s+");
-        if (parts.length >= 3 && s.length() > 15) return parts[0] + "\n" + s.substring(parts[0].length()).trim();
-        if (parts.length == 2 && s.length() > 14) return parts[0] + "\n" + parts[1];
-        return s;
-    }
-
-    private LinearLayout shareScoreBlock(String name, String wins, int color, boolean active, boolean onDark) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER);
-        box.setPadding(dp(4), dp(2), dp(4), dp(2));
-
-        TextView num = text(wins, active ? 32 : 24, active ? Color.WHITE : INK, true);
-        num.setGravity(Gravity.CENTER);
-        num.setFontFeatureSettings("'tnum' 1");
-        if (active) {
-            num.setPadding(dp(12), dp(5), dp(12), dp(5));
-            num.setBackground(roundedGradient(new int[] { color, softColor(color, 0.12f) }, 18));
-        }
-        box.addView(num, matchWrap());
-
-        TextView label = text(name, 9, onDark ? INK : EYEBROW, true);
-        label.setGravity(Gravity.CENTER);
-        label.setSingleLine(true);
-        label.setPadding(0, dp(4), 0, 0);
-        box.addView(label, matchWrap());
-        return box;
-    }
-
-    private View shareMetricRow(HeadToHeadComparison h, Metric m, TeamPalette paletteA, TeamPalette paletteB) {
-        Double a = h.statsA.get(m.key);
-        Double b = h.statsB.get(m.key);
-        int winner = headToHeadWinner(h, m);
-        int winnerColor = winner < 0 ? paletteA.primary : (winner > 0 ? paletteB.primary : EYEBROW);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(dp(11), dp(9), dp(11), dp(9));
-        LinearLayout.LayoutParams lp = matchWrap();
-        lp.setMargins(0, dp(5), 0, 0);
-        row.setLayoutParams(lp);
-        row.setBackground(roundedStroke(INK, INK, 18, 1));
-
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView leftValue = shareMetricValue(format(a, m), winner < 0 ? paletteA.primary : Color.rgb(42, 49, 63), winner < 0, Gravity.LEFT);
-        top.addView(leftValue, new LinearLayout.LayoutParams(0, -2, 1));
-
-        LinearLayout center = new LinearLayout(this);
-        center.setOrientation(LinearLayout.VERTICAL);
-        center.setGravity(Gravity.CENTER);
-        TextView label = text(m.label.toUpperCase(Locale.US), 11, Color.rgb(54, 63, 78), true);
-        label.setGravity(Gravity.CENTER);
-        label.setLetterSpacing(0.08f);
-        center.addView(label, matchWrap());
-        TextView edge = text(winner == 0 ? "EVEN" : (winner < 0 ? shortName(h.nameA).toUpperCase(Locale.US) : shortName(h.nameB).toUpperCase(Locale.US)), 8, winnerColor, true);
-        edge.setGravity(Gravity.CENTER);
-        edge.setSingleLine(true);
-        center.addView(edge, matchWrap());
-        top.addView(center, new LinearLayout.LayoutParams(0, -2, 0.9f));
-
-        TextView rightValue = shareMetricValue(format(b, m), winner > 0 ? paletteB.primary : Color.rgb(42, 49, 63), winner > 0, Gravity.RIGHT);
-        top.addView(rightValue, new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(top, matchWrap());
-
-        View rail = new View(this);
-        int[] railColors;
-        if (winner < 0) {
-            railColors = new int[] { softColor(paletteA.primary, 0.18f), softColor(paletteA.primary, 0.62f), INK, softColor(paletteB.primary, 0.78f) };
-        } else if (winner > 0) {
-            railColors = new int[] { softColor(paletteA.primary, 0.78f), INK, softColor(paletteB.primary, 0.60f), softColor(paletteB.primary, 0.18f) };
-        } else {
-            railColors = new int[] { softColor(paletteA.primary, 0.70f), INK, softColor(paletteB.primary, 0.70f) };
-        }
-        rail.setBackground(roundedGradient(railColors, 6));
-        LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(-1, dp(6));
-        railLp.setMargins(0, dp(6), 0, 0);
-        row.addView(rail, railLp);
-        return row;
-    }
-
-    private TextView shareMetricValue(String value, int color, boolean winner, int gravity) {
-        TextView tv = text(value, winner ? 20 : 18, color, true);
-        tv.setGravity(gravity | Gravity.CENTER_VERTICAL);
-        tv.setFontFeatureSettings("'tnum' 1");
-        tv.setSingleLine(true);
-        tv.setPadding(winner ? dp(9) : 0, winner ? dp(5) : 0, winner ? dp(9) : 0, winner ? dp(5) : 0);
-        if (winner) tv.setBackground(roundedStroke(softColor(color, 0.90f), softColor(color, 0.62f), 15, 1));
-        return tv;
-    }
-
-    private View categoryPill(String label, String winner, TeamPalette paletteA, TeamPalette paletteB) {
-        int color = NAVY;
-        if (winner.startsWith("A:")) { color = paletteA.primary; winner = winner.substring(2); }
-        else if (winner.startsWith("B:")) { color = paletteB.primary; winner = winner.substring(2); }
-        else if (winner.startsWith("T:")) { winner = winner.substring(2); }
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER);
-        box.setPadding(dp(5), dp(8), dp(5), dp(8));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
-        lp.setMargins(dp(2), 0, dp(2), 0);
-        box.setLayoutParams(lp);
-        box.setBackground(roundedStroke(softColor(color, 0.93f), softColor(color, 0.65f), 15, 1));
-        TextView top = text(label.toUpperCase(Locale.US), 8, EYEBROW, true);
-        top.setGravity(Gravity.CENTER);
-        top.setLetterSpacing(0.05f);
-        box.addView(top, matchWrap());
-        TextView bottom = text(winner, 10, color, true);
-        bottom.setGravity(Gravity.CENTER);
-        bottom.setSingleLine(true);
-        bottom.setPadding(0, dp(2), 0, 0);
-        box.addView(bottom, matchWrap());
-        return box;
-    }
-
-    private String categoryWinner(HeadToHeadComparison h, String[] keys) {
-        int a = 0, b = 0;
-        for (String key : keys) {
-            Metric m = findMetricByKey(key);
-            if (m == null) continue;
-            if (!selectedMetricKeys.contains(m.key)) continue;
-            int w = headToHeadWinner(h, m);
-            if (w < 0) a++; else if (w > 0) b++;
-        }
-        if (a == 0 && b == 0) return "T:—";
-        if (a == b) return "T:Split";
-        return (a > b ? "A:" + shortName(h.nameA) : "B:" + shortName(h.nameB));
-    }
 
 
     // v256: compact legend so users can separate two ideas:
@@ -12785,12 +11430,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return paletteForAbbr(p == null ? "" : p.teamAbbr);
     }
 
-    private int deltaColorForHeadToHead(Double delta, Metric m, TeamPalette paletteA, TeamPalette paletteB) {
-        if (delta == null || delta == 0) return MUTED;
-        boolean leftBetter = delta > 0;
-        if (m.higherGood != null && !m.higherGood) leftBetter = delta < 0;
-        return leftBetter ? paletteA.primary : paletteB.primary;
-    }
 
     private String[] teamDisplayNameParts(String name) {
         String s = safe(name).trim();
@@ -12926,14 +11565,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         }
     }
 
-    private TextView summaryPill(String label, String value) {
-        TextView tv = text(label + "\n" + value, 12, INK, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(6), dp(9), dp(6), dp(9));
-        tv.setBackground(roundedStroke(INK, LINE, 16, 1));
-        tv.setLineSpacing(dp(2), 1.0f);
-        return tv;
-    }
 
     private TextView profileDataPill(String value, String label, TeamPalette palette) {
         TextView tv = text(label + "\n" + value, 9, Color.WHITE, true);
@@ -12946,32 +11577,8 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return tv;
     }
 
-    private TextView smallDataPill(String value) {
-        TextView tv = text(value, 11, Color.rgb(64, 75, 94), true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(6), dp(4), dp(6), dp(4));
-        tv.setBackground(roundedStroke(Color.WHITE, INK, 12, 1));
-        tv.setFontFeatureSettings("'tnum' 1");  // v29: tabular figures for count pills
-        return tv;
-    }
 
-    private TextView insightTile(String label, String value, int accent) {
-        TextView tv = text(label + "\n" + value, 12, accent, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(6), dp(8), dp(6), dp(8));
-        tv.setBackground(roundedStroke(Color.WHITE, INK, 16, 1));
-        tv.setLineSpacing(dp(2), 1.0f);
-        return tv;
-    }
 
-    private String keyStatSummary(Stats s) {
-        if (s == null) return "—";
-        Double w = s.get("wOBA");
-        Double x = s.get("xwOBA");
-        Double l = s.get("luck");
-        String luckText = l == null ? "" : " · Luck " + new DecimalFormat("+0.000;-0.000").format(l);
-        return "wOBA " + format(w, metricByKey("wOBA")) + "\nxwOBA " + format(x, metricByKey("xwOBA")) + luckText;
-    }
 
     private Metric metricByKey(String key) {
         for (Metric m : metrics) if (m.key.equals(key)) return m;
@@ -13088,60 +11695,8 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         renderTrendForMetric(row, c, m, palette);
     }
 
-    private void addTrendModeControl(Comparison c, TeamPalette palette) {
-        boolean hasSeason = c != null && c.seasonTrends != null && !c.seasonTrends.isEmpty();
-        boolean hasSeasons = c != null && c.recentSeasons != null && c.recentSeasons.size() >= 2;
-        if (!hasSeason && !hasSeasons) return;
 
-        LinearLayout wrap = new LinearLayout(this);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(0, 0, 0, dp(7));
-        LinearLayout title = new LinearLayout(this);
-        title.setOrientation(LinearLayout.HORIZONTAL);
-        title.setGravity(Gravity.CENTER_VERTICAL);
-        title.addView(text("Trend", 11, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
-        TextView hint = text(trendModeCaption(), 9, MUTED, false);
-        hint.setGravity(Gravity.RIGHT);
-        title.addView(hint);
-        wrap.addView(title, matchWrap());
 
-        HorizontalScrollView scroller = new HorizontalScrollView(this);
-        scroller.setHorizontalScrollBarEnabled(false);
-        LinearLayout tabs = new LinearLayout(this);
-        tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.setPadding(0, dp(5), 0, 0);
-        addTrendTab(tabs, "Season", "season", palette, hasSeason);
-        addTrendTab(tabs, "30d", "30d", palette, hasSeason);
-        addTrendTab(tabs, "15d", "15d", palette, hasSeason);
-        addTrendTab(tabs, "7d", "7d", palette, hasSeason);
-        addTrendTab(tabs, "Years", "years", palette, hasSeasons);
-        scroller.addView(tabs, new HorizontalScrollView.LayoutParams(-2, -2));
-        wrap.addView(scroller, matchWrap());
-        metricBox.addView(wrap, matchWrap());
-    }
-
-    private void addTrendTab(LinearLayout tabs, String label, String mode, TeamPalette palette, boolean enabled) {
-        TextView tv = text(label, 11, enabled ? (mode.equals(trendWindowMode) ? Color.WHITE : palette.primary) : INK_DIM, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(11), dp(6), dp(11), dp(6));
-        tv.setBackground(mode.equals(trendWindowMode) && enabled ? roundedGradient(new int[] { palette.primary, palette.secondary }, 14) : roundedStroke(Color.WHITE, INK, 14, 1));
-        tv.setOnClickListener(v -> {
-            trendWindowMode = mode;
-            if (lastComparison != null) {
-                if (expectedMode) renderExpectedComparison(lastComparison); else renderComparison(lastComparison);
-            }
-        });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.setMargins(0, 0, dp(6), 0);
-        tabs.addView(tv, lp);
-    }
-
-    private String trendModeCaption() {
-        if ("years".equals(trendWindowMode)) return "year-by-year";
-        if ("month".equals(trendWindowMode)) return "season with monthly splits";
-        if ("season".equals(trendWindowMode)) return "season with monthly splits";
-        return trendWindowMode + " window average";
-    }
 
     private void resetTrendDefaults() {
         trendWindowMode = "15d";
@@ -13156,7 +11711,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     }
 
     private boolean isCurrentSeason(int season) {
-        return season == Calendar.getInstance().get(Calendar.YEAR);
+        return season == latestSeason();
     }
 
     private boolean isRollingTrendMode(String mode) {
@@ -13309,19 +11864,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         parent.addView(shell, shellLp);
     }
 
-    private ArrayList<Double> trendValues(ArrayList<TrendPoint> points) {
-        ArrayList<Double> values = new ArrayList<>();
-        if (points == null) return values;
-        for (TrendPoint p : points) values.add(p == null ? null : p.value);
-        return values;
-    }
 
-    private ArrayList<String> trendLabels(ArrayList<TrendPoint> points) {
-        ArrayList<String> labels = new ArrayList<>();
-        if (points == null) return labels;
-        for (TrendPoint p : points) labels.add(p == null ? "" : p.label);
-        return labels;
-    }
 
     private LinearLayout trendDateRow(ArrayList<String> labels) {
         LinearLayout row = new LinearLayout(this);
@@ -13466,30 +12009,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return row;
     }
 
-    private LinearLayout trendReferenceRow(ArrayList<Double> values, ArrayList<String> labels, Metric m) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        Double min = null, max = null;
-        for (Double v : values) {
-            if (v == null || Double.isNaN(v)) continue;
-            min = min == null ? v : Math.min(min, v);
-            max = max == null ? v : Math.max(max, v);
-        }
-        String firstLabel = labels == null || labels.isEmpty() ? "Start" : safe(labels.get(0));
-        String lastLabel = labels == null || labels.isEmpty() ? "Now" : safe(labels.get(labels.size() - 1));
-        row.addView(trendRefText(firstLabel, Gravity.LEFT), new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(trendRefText("Range " + format(min, m) + "–" + format(max, m), Gravity.CENTER), new LinearLayout.LayoutParams(0, -2, 2));
-        row.addView(trendRefText(lastLabel, Gravity.RIGHT), new LinearLayout.LayoutParams(0, -2, 1));
-        return row;
-    }
 
-    private TextView trendRefText(String s, int gravity) {
-        TextView tv = text(s, 11, INK_SOFT, true);
-        tv.setGravity(gravity);
-        tv.setSingleLine(true);
-        tv.setFontFeatureSettings("'tnum' 1");
-        return tv;
-    }
 
 
     private Double lastNonNull(ArrayList<Double> values) {
@@ -13501,17 +12021,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return null;
     }
 
-    private Double avgNonNull(ArrayList<Double> values) {
-        if (values == null) return null;
-        double sum = 0;
-        int n = 0;
-        for (Double v : values) {
-            if (v == null || Double.isNaN(v)) continue;
-            sum += v;
-            n++;
-        }
-        return n == 0 ? null : sum / n;
-    }
 
     private LinearLayout statValueColumn(String title, String value, String detail, int color, boolean emphasized) {
         LinearLayout box = new LinearLayout(this);
@@ -13537,62 +12046,12 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return box;
     }
 
-    private View percentileDuelView(String nameA, Double pctA, int colorA, String nameB, Double pctB, int colorB) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(7), 0, dp(1));
-        row.addView(percentileTile(shortName(nameA), pctA, colorA), weightLp());
-        TextView mid = text("percentile", 9, MUTED, true);
-        mid.setGravity(Gravity.CENTER);
-        row.addView(mid, new LinearLayout.LayoutParams(dp(68), -1));
-        row.addView(percentileTile(shortName(nameB), pctB, colorB), weightLp());
-        return row;
-    }
-
-    private View percentileTile(String label, Double pct, int color) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(8), dp(6), dp(8), dp(6));
-        box.setBackground(roundedStroke(INK, softColor(color, 0.55f), 14, 1));
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView name = text(label, 10, color, true);
-        top.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView pctText = text(percentileBigLabel(pct), 16, INK, true);
-        pctText.setGravity(Gravity.RIGHT);
-        pctText.setFontFeatureSettings("'tnum' 1");  // v29: tabular figures for percentile
-        top.addView(pctText);
-        box.addView(top, matchWrap());
-        PercentileMiniBarView mini = new PercentileMiniBarView(this, color, pct);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(8));
-        lp.setMargins(0, dp(5), 0, 0);
-        box.addView(mini, lp);
-        return box;
-    }
-
-    private TextView tinyValue(String label, String value, int color) {
-        TextView tv = text(label + "\n" + value, 10, color, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(2), dp(1), dp(2), dp(1));
-        return tv;
-    }
 
 
 
-    private int metricAccentColor(Metric m, Double delta) {
-        if (delta == null || m.higherGood == null) return NAVY;
-        boolean good = delta > 0;
-        if (!m.higherGood) good = delta < 0;
-        return good ? TEAL_DARK : SALMON;
-    }
 
-    private TextView compactValue(String label, String value, int color) {
-        TextView tv = text(label + "\n" + value, 11, color, true);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(3), dp(1), dp(3), dp(1));
-        return tv;
-    }
+
+
 
     private void renderPlayerStandings(ArrayList<LeaderboardEntry> entries, int season, Metric metric) {
         standingsBox.setVisibility(View.VISIBLE);
@@ -13600,7 +12059,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         LinearLayout card = premiumPanelCard(24);
         card.setPadding(dp(14), dp(14), dp(14), dp(14));
         standingsBox.addView(card, matchWrap());
-        addLeaderboardHeader(card, "Player leaders · " + metric.label, season + " season · top " + Math.min(30, entries.size()));
+        addLeaderboardHeader(card, "Player leaders · " + metric.label, season + " season · " + qualificationLabel(season, metric) + " · top " + Math.min(30, entries.size()));
         addRankingScopeToggle(card, false);
         boolean luckMode = metric.key.equals("luck");
 
@@ -13890,7 +12349,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     private ArrayList<Player> fetchPlayersFromSingleEndpoint(Map<Integer, Team> teamsById) {
         ArrayList<Player> players = new ArrayList<>();
         try {
-            int season = Calendar.getInstance().get(Calendar.YEAR);
+            int season = latestSeason(); // v471: the calendar year has no active players until Opening Day
             String url = "https://statsapi.mlb.com/api/v1/sports/1/players?season=" + season + "&activeStatus=Y&hydrate=currentTeam,primaryPosition";
             String text = httpGet(url);
             JSONArray people = new JSONObject(text).optJSONArray("people");
@@ -13954,9 +12413,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return hasSelectedSide;
     }
 
-    private void ensureDirectPlayerStatsIfNeeded(Player player, int season, Stats stats) {
-        ensureDirectPlayerStatsForScope(player, season, stats, currentStatScope());
-    }
 
     private void ensureDirectPlayerStatsForScope(Player player, int season, Stats stats, StatScope scope) {
         if (player == null || stats == null) return;
@@ -13974,25 +12430,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         }
     }
 
-    private void ensureDirectTeamStatsIfNeeded(Team team, int season, Stats stats) {
-        ensureDirectTeamStatsForScope(team, season, stats, currentStatScope());
-    }
 
-    private void ensureDirectTeamStatsForScope(Team team, int season, Stats stats, StatScope scope) {
-        if (team == null || stats == null) return;
-        if (scope == StatScope.PITCH_ONLY || scope == StatScope.BOTH || selectedSideHasNoValues(stats, "pitch")) {
-            if (scope != StatScope.HIT_ONLY) {
-                Stats directPitch = fetchDirectTeamSeasonStats(team, season, true);
-                if (directPitch != null && directPitch.anyValue()) stats.mergeFrom(directPitch);
-            }
-        }
-        if (scope == StatScope.HIT_ONLY || scope == StatScope.BOTH || selectedSideHasNoValues(stats, "hit")) {
-            if (scope != StatScope.PITCH_ONLY) {
-                Stats directHit = fetchDirectTeamSeasonStats(team, season, false);
-                if (directHit != null && directHit.anyValue()) stats.mergeFrom(directHit);
-            }
-        }
-    }
 
     private Map<String, Stats> fetchLeagueTeamStatsForScope(int season, StatScope scope, Map<String, Stats> aggregateSeeds) {
         String cacheKey = season + ":" + (scope == null ? "BOTH" : scope.name());
@@ -14115,12 +12553,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         }
     }
 
-    private Double officialTeamWinPct(Team team, int season) {
-        if (team == null) return null;
-        Map<String, Double> official = fetchOfficialTeamWinPctMap(season);
-        if (official == null || official.isEmpty()) return null;
-        return official.get(team.key());
-    }
 
     private Double normalizeWinPct(Double pct) {
         if (pct == null || Double.isNaN(pct)) return null;
@@ -14313,9 +12745,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return false;
     }
 
-    private boolean selectedHasBothHitAndPitch() {
-        return selectedHasMetricSide("hit") && selectedHasMetricSide("pitch");
-    }
 
     private ArrayList<LeaderboardEntry> fetchCombinedPlayerLeaderboard(int season) throws Exception {
         LinkedHashMap<Integer, LeaderboardEntry> byId = new LinkedHashMap<>();
@@ -14364,13 +12793,7 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return fetchCombinedPlayerLeaderboard(season);
     }
 
-    private ArrayList<LeaderboardEntry> fetchLeaderboardForPlayerContext(Player player, int season) throws Exception {
-        return fetchLeaderboardForScope(season, scopeForPlayer(player));
-    }
 
-    private ArrayList<LeaderboardEntry> fetchLeaderboardForHeadToHeadPlayers(Player a, Player b, int season) throws Exception {
-        return fetchLeaderboardForScope(season, scopeForPlayers(a, b));
-    }
 
     private ArrayList<LeaderboardEntry> fetchLeaderboard(int season) throws Exception {
         ArrayList<LeaderboardEntry> cached = leaderboardCache.get(season);
@@ -14618,7 +13041,10 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
                 Stats s = pitching ? statsFromPitchingJson(stat) : statsFromHittingJson(stat);
                 if (id > 0 && !name.isEmpty() && (s.pa > 0 || s.bbe > 0 || s.ip > 0 || s.anyValue())) out.add(new LeaderboardEntry(id, name, teamName, teamAbbr, s));
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            // v471: logged instead of swallowed; a parse failure here silently truncated the list.
+            android.util.Log.w("StatcastCompare", "standard leaderboard failed: " + (pitching ? "pitching " : "hitting ") + season, e);
+        }
         return out;
     }
 
@@ -14664,10 +13090,10 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         s.put("__sb", (double) sb);
         s.put("__games", (double) games);
 
-        Double avg = ab > 0 ? hits / (double) ab : numFromJsonAny(stat, "avg", "battingAverage");
-        Double obp = (ab + bb + hbp + sf) > 0 ? (hits + bb + hbp) / (double) (ab + bb + hbp + sf) : numFromJsonAny(stat, "obp", "onBasePercentage");
-        Double slg = ab > 0 ? tb / (double) ab : numFromJsonAny(stat, "slg", "sluggingPercentage");
-        Double ops = obp != null && slg != null ? obp + slg : numFromJsonAny(stat, "ops", "onBasePlusSlugging");
+        Double avg = ab > 0 ? (Double) (hits / (double) ab) : numFromJsonAny(stat, "avg", "battingAverage");
+        Double obp = (ab + bb + hbp + sf) > 0 ? (Double) ((hits + bb + hbp) / (double) (ab + bb + hbp + sf)) : numFromJsonAny(stat, "obp", "onBasePercentage");
+        Double slg = ab > 0 ? (Double) (tb / (double) ab) : numFromJsonAny(stat, "slg", "sluggingPercentage");
+        Double ops = obp != null && slg != null ? (Double) (obp + slg) : numFromJsonAny(stat, "ops", "onBasePlusSlugging");
 
         s.put("avg", avg);
         s.put("obp", obp);
@@ -14744,12 +13170,16 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         s.put("__gs", (double) starts);
         s.put("__pitches", (double) pitchesThrown);
 
-        s.put("era", ip > 0 ? er * 9.0 / ip : num(stat.optString("era", "")));
-        s.put("whip", ip > 0 ? (hits + bb) / ip : num(stat.optString("whip", "")));
-        s.put("k9", ip > 0 ? k * 9.0 / ip : num(stat.optString("strikeoutsPer9Inn", "")));
-        s.put("bb9", ip > 0 ? bb * 9.0 / ip : num(stat.optString("walksPer9Inn", "")));
-        s.put("pHr9", ip > 0 ? hr * 9.0 / ip : numFromJsonAny(stat, "homeRunsPer9", "homeRunsPer9Inn", "hr9"));
-        s.put("kbb", bb > 0 ? k / (double) bb : (k > 0 ? (double) k : num(stat.optString("strikeoutWalkRatio", ""))));
+        // v471: the (Double) casts matter. "cond ? double : Double" unboxes the Double branch, so a
+        // pitcher with 0 IP or 0 K/0 BB (era "-.--" → null) threw a NullPointerException. That
+        // aborted fetchStandardLeaderboard after ~5 rows (the exception was swallowed), so league
+        // ERA/WHIP came from almost no data: MLB avg ERA showed 0.00. Same fix in the hitting parser.
+        s.put("era", ip > 0 ? (Double) (er * 9.0 / ip) : num(stat.optString("era", "")));
+        s.put("whip", ip > 0 ? (Double) ((hits + bb) / ip) : num(stat.optString("whip", "")));
+        s.put("k9", ip > 0 ? (Double) (k * 9.0 / ip) : num(stat.optString("strikeoutsPer9Inn", "")));
+        s.put("bb9", ip > 0 ? (Double) (bb * 9.0 / ip) : num(stat.optString("walksPer9Inn", "")));
+        s.put("pHr9", ip > 0 ? (Double) (hr * 9.0 / ip) : numFromJsonAny(stat, "homeRunsPer9", "homeRunsPer9Inn", "hr9"));
+        s.put("kbb", bb > 0 ? (Double) (k / (double) bb) : (k > 0 ? (Double) (double) k : num(stat.optString("strikeoutWalkRatio", ""))));
         s.put("pitchK", (double) k);
         s.put("pitchBB", (double) bb);
         if (bf > 0) {
@@ -14783,9 +13213,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return s;
     }
 
-    private int intFromJson(JSONObject obj, String key) {
-        try { return Integer.parseInt(obj.optString(key, "0").replace(",", "")); } catch (Exception e) { return obj.optInt(key, 0); }
-    }
 
 
     private boolean jsonHasAny(JSONObject obj, String... keys) {
@@ -15064,7 +13491,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     private static class StartWindow {
         int starts = 0; double ip = 0; int er = 0, k = 0, bb = 0, hits = 0;
         double era() { return ip > 0 ? er * 9.0 / ip : -1; }
-        double kPer9() { return ip > 0 ? k * 9.0 / ip : -1; }
     }
 
     private StartWindow lastNStartsById(int pitcherId, int n) {
@@ -15222,19 +13648,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         }
     }
 
-    private Stats statsForWindowEnding(ArrayList<GameLogEntry> logs, Date end, int days) {
-        if (logs == null || logs.isEmpty() || end == null) return null;
-        ArrayList<GameLogEntry> daily = dailyGameLogs(logs);
-        long cutoff = end.getTime() - (long) Math.max(0, days - 1) * 24L * 60L * 60L * 1000L;
-        WeightedStatsBuilder b = new WeightedStatsBuilder(metrics, true);
-        int games = 0;
-        for (GameLogEntry g : daily) {
-            if (g == null || g.date == null) continue;
-            long t = g.date.getTime();
-            if (t <= end.getTime() && t >= cutoff) { b.add(g.stats); games++; }
-        }
-        return games == 0 ? null : b.build();
-    }
 
     private ArrayList<GameLogEntry> fetchPlayerGameLogs(Player player, int season) {
         ArrayList<GameLogEntry> cached = gameLogCache.get(player.id + ":" + season + ":" + (isPitcher(player) ? "pitch" : "hit"));
@@ -15359,13 +13772,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return frame;
     }
 
-    private TextView teamBadge(String abbr, int sizeDp, int sp, TeamPalette palette) {
-        // Kept only for older fallback references. Team logo surfaces now use a logo/shape without text.
-        TextView badge = text("", sp, Color.WHITE, true);
-        badge.setGravity(Gravity.CENTER);
-        badge.setBackground(roundedGradient(new int[] { palette.primary, palette.secondary }, Math.max(12, sizeDp / 2)));
-        return badge;
-    }
 
     private void loadPlayerImage(int playerId, ImageView imageView) {
         if (playerId <= 0) return;
@@ -16096,14 +14502,84 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
         return season < Calendar.getInstance().get(Calendar.YEAR);
     }
 
+    // v471: the season the app should default to. Before, every screen used the calendar year, so
+    // from Jan 1 until Opening Day the app defaulted to a season with no games and no Statcast data.
+    // The calendar year counts only once its regular season has started. The real start date comes
+    // from MLB (fetched in the background and kept in prefs); until it's known, assume March 20.
+    private static final String PREFS_SEASON_DATES = "season_dates_v1";
+
+    private int latestSeason() {
+        Calendar now = Calendar.getInstance();
+        int year = now.get(Calendar.YEAR);
+        String start = getSharedPreferences(PREFS_SEASON_DATES, MODE_PRIVATE).getString("start_" + year, null);
+        long startMs = 0L;
+        if (start != null) {
+            try {
+                SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                startMs = f.parse(start).getTime();
+            } catch (Exception ignored) { startMs = 0L; }
+        }
+        if (startMs <= 0L) {
+            Calendar fallback = Calendar.getInstance();
+            fallback.set(year, Calendar.MARCH, 20, 0, 0, 0);
+            startMs = fallback.getTimeInMillis();
+        }
+        return now.getTimeInMillis() >= startMs ? year : year - 1;
+    }
+
+    // v471: regular-season dates for a season ("yyyy-MM-dd"), or null until fetched.
+    private String seasonDate(int season, String which) {
+        return getSharedPreferences(PREFS_SEASON_DATES, MODE_PRIVATE).getString(which + "_" + season, null);
+    }
+
+    // v471: fetch this year's and last year's regular-season dates once per launch. Runs off the
+    // main thread; the result only changes the default season on a later screen build.
+    private void refreshSeasonDatesAsync() {
+        final int year = Calendar.getInstance().get(Calendar.YEAR);
+        io.execute(() -> {
+            SharedPreferences.Editor ed = getSharedPreferences(PREFS_SEASON_DATES, MODE_PRIVATE).edit();
+            for (int y = year - 1; y <= year; y++) {
+                try {
+                    JSONObject o = new JSONObject(httpGet("https://statsapi.mlb.com/api/v1/seasons/" + y + "?sportId=1"));
+                    JSONArray seasons = o.optJSONArray("seasons");
+                    JSONObject s = seasons == null || seasons.length() == 0 ? null : seasons.optJSONObject(0);
+                    if (s == null) continue;
+                    String start = s.optString("regularSeasonStartDate", "");
+                    String end = s.optString("regularSeasonEndDate", "");
+                    if (!start.isEmpty()) ed.putString("start_" + y, start);
+                    if (!end.isEmpty()) ed.putString("end_" + y, end);
+                } catch (Exception ignored) { /* keep the March 20 fallback */ }
+            }
+            ed.apply();
+        });
+    }
+
     private String cacheSafe(String key) {
         return key == null ? "" : key.replaceAll("[^A-Za-z0-9_-]", "_");
     }
 
+    // v471: versioned. Computed season stats are cached forever for completed seasons, so a fix to
+    // the stat math (e.g. v471's pitcher ERA/WHIP for past seasons) would never reach entries that
+    // were cached while broken. Bump this whenever what gets cached changes; old dirs are deleted.
+    private static final String SEASON_STATS_DIR = "season_stats_v3";
+
     private File seasonStatsCacheFile(String key) {
-        File dir = new File(getCacheDir(), "season_stats");
+        File dir = new File(getCacheDir(), SEASON_STATS_DIR);
         dir.mkdirs();
         return new File(dir, key + ".json");
+    }
+
+    private void deleteStaleSeasonStatsCachesAsync() {
+        io.execute(() -> {
+            File[] dirs = getCacheDir().listFiles();
+            if (dirs == null) return;
+            for (File d : dirs) {
+                if (!d.isDirectory() || !d.getName().startsWith("season_stats") || d.getName().equals(SEASON_STATS_DIR)) continue;
+                File[] files = d.listFiles();
+                if (files != null) for (File f : files) f.delete();
+                d.delete();
+            }
+        });
     }
 
     private Stats loadCachedSeasonStats(String key) {
@@ -16297,21 +14773,6 @@ private FrameLayout buildLiveLogoDuelShell(Team away, Team home, TeamPalette awa
     private String signedFormat(Double v, Metric m) {
         if (v == null || Double.isNaN(v)) return "—";
         return (v > 0 ? "+" : "") + format(v, m);
-    }
-    private double[] scaleValues(Double[] values, Metric m) {
-        ArrayList<Double> valid = new ArrayList<>();
-        for (Double v : values) if (v != null && !Double.isNaN(v)) valid.add(v);
-        double[] out = new double[values.length];
-        if (valid.isEmpty()) return out;
-        double[] domain = metricScaleDomain(m, values);
-        double lo = domain[0], hi = domain[1];
-        if (hi <= lo) { lo -= 1; hi += 1; }
-        for (int i = 0; i < values.length; i++) {
-            Double v = values[i];
-            if (v == null || Double.isNaN(v)) out[i] = 0;
-            else out[i] = Math.max(7, Math.min(100, ((v - lo) / (hi - lo)) * 100));
-        }
-        return out;
     }
 
     private double[] metricScaleDomain(Metric m, Double[] values) {
@@ -19145,22 +17606,6 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
 // team-color underline, then the pitcher. (Dropped the full team name, which the user noted
 // was redundant with the abbreviation and the watermark logo.)
 
-    private void loadCompactLineScore(LiveGame game, LinearLayout host, TeamPalette awayPalette, TeamPalette homePalette) {
-        if (game == null || host == null) return;
-        io.execute(() -> {
-            fetchCompactLineScoreInto(game);
-            main.post(() -> {
-                if (host.getParent() == null) return;
-                if (!game.lineScoreLoaded || game.lineInnings.isEmpty()) {
-                    host.setVisibility(View.GONE);
-                    return;
-                }
-                host.removeAllViews();
-                host.addView(compactLineScoreCard(game, awayPalette, homePalette), matchWrap());
-                host.setVisibility(View.VISIBLE);
-            });
-        });
-    }
 
     private void fetchCompactLineScoreInto(LiveGame game) {
         if (game == null || game.gamePk <= 0) return;
@@ -20065,22 +18510,6 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         private float mapZ(float z, float lo, float hi, float pad, float plot) { return pad + (hi - z) / (hi - lo) * plot; }
     }
 
-    // Stable color per pitch family.
-    private int pitchTypeColor(String code) {
-        if (code == null) return Color.rgb(150, 170, 200);
-        switch (code) {
-            case "FF": return Color.rgb(255, 86, 86);    // four-seam — red
-            case "SI": case "FT": return Color.rgb(255, 142, 60); // sinker — orange
-            case "FC": return Color.rgb(255, 196, 60);   // cutter — amber
-            case "SL": return Color.rgb(120, 200, 255);  // slider — blue
-            case "ST": return Color.rgb(90, 170, 255);   // sweeper
-            case "CU": case "KC": return Color.rgb(170, 130, 255); // curve — purple
-            case "CH": return Color.rgb(90, 220, 160);   // change — green
-            case "FS": return Color.rgb(60, 200, 200);   // splitter — teal
-            case "SV": return Color.rgb(140, 180, 255);  // slurve
-            default: return Color.rgb(150, 170, 200);
-        }
-    }
 
     // v354: one shared outcome language for zone markers + pitch list + result-card accents.
     // 1 ball, 2 strike, 3 foul, 4 in-play out, 5 in-play/reached, 6 run-scoring play.
@@ -20200,28 +18629,6 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         return now < liveResultHoldUntilMs ? latest : -1;
     }
 
-    private View countDotsRow(String label, int filled, int total, int fillColor) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView lab = text(label, 9, INK_DIM, true);
-        lab.setLetterSpacing(0.04f);
-        LinearLayout.LayoutParams labLp = new LinearLayout.LayoutParams(dp(14), -2);
-        row.addView(lab, labLp);
-        for (int i = 0; i < total; i++) {
-            View dot = new View(this);
-            boolean on = i < filled;
-            GradientDrawable gd = new GradientDrawable();
-            gd.setShape(GradientDrawable.OVAL);
-            gd.setColor(on ? fillColor : Color.argb(30, 255, 255, 255));
-            if (!on) gd.setStroke(dp(1), Color.argb(80, 255, 255, 255));
-            dot.setBackground(gd);
-            LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(dp(8), dp(8));
-            dl.setMargins(dp(3), 0, 0, 0);
-            row.addView(dot, dl);
-        }
-        return row;
-    }
 
     private String ordinalNum(int n) {
         if (n <= 0) return String.valueOf(n);
@@ -21386,11 +19793,6 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         return -1;
     }
 
-    private LinearLayout.LayoutParams bannerLp() {
-        LinearLayout.LayoutParams lp = matchWrap();
-        lp.setMargins(0, 0, 0, 0);
-        return lp;
-    }
 
     private int resultEventSlotHeight() {
         return dp(126);
@@ -21469,67 +19871,8 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         else playCardIn(v);
     }
 
-    // v317: a dedicated showcase for the most recent pitch — big velo, type, result, and whatever
-    // Statcast data we have (EV/LA/distance on contact). Sits above the result banner.
-    // v318: ONE unified result card. Content depends on the situation; animation is identical.
-    //   completePitch == null  → at-bat is COMPLETE: show the outcome (color by outcome) + EV/LA/dist
-    //   completePitch != null  → at-bat IN PROGRESS: show that pitch's data (color by pitch type)
-    private View compactDueUpCard(LiveGame game, int accent) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setGravity(Gravity.CENTER);
-        card.setPadding(dp(12), dp(9), dp(12), dp(9));
-        card.setBackground(roundedGradientStroke(new int[] {
-                Color.argb(34, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                Color.argb(12, Color.red(accent), Color.green(accent), Color.blue(accent))
-        }, 14, Color.argb(100, Color.red(accent), Color.green(accent), Color.blue(accent)), 1));
-        TextView eyebrow = text("DUE UP", 7, accent, true);
-        eyebrow.setLetterSpacing(0.18f);
-        eyebrow.setGravity(Gravity.CENTER);
-        card.addView(eyebrow, matchWrap());
-        String names = dueUpNames(game);
-        TextView head = text(names, 13, INK, true);
-        head.setGravity(Gravity.CENTER);
-        head.setSingleLine(true);
-        head.setEllipsize(TextUtils.TruncateAt.END);
-        head.setPadding(0, dp(2), 0, 0);
-        card.addView(head, matchWrap());
-        return card;
-    }
 
-    private View compactLastPlayCard(LiveAtBat ab, int fallbackColor) {
-        int accent = outcomeColorFromText(safe(ab == null ? "" : ab.result) + " " + safe(ab == null ? "" : ab.description), fallbackColor);
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setGravity(Gravity.CENTER);
-        card.setPadding(dp(12), dp(9), dp(12), dp(9));
-        card.setBackground(roundedGradientStroke(new int[] {
-                Color.argb(28, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                Color.argb(10, Color.red(accent), Color.green(accent), Color.blue(accent))
-        }, 14, Color.argb(92, Color.red(accent), Color.green(accent), Color.blue(accent)), 1));
-        TextView eyebrow = text("LAST PLAY", 7, accent, true);
-        eyebrow.setLetterSpacing(0.18f);
-        eyebrow.setGravity(Gravity.CENTER);
-        card.addView(eyebrow, matchWrap());
-        String line = !safe(ab == null ? "" : ab.description).isEmpty() ? ab.description : safe(ab == null ? "" : ab.result);
-        TextView head = text(line, 11, INK_DIM, false);
-        head.setGravity(Gravity.CENTER);
-        head.setMaxLines(2);
-        head.setEllipsize(TextUtils.TruncateAt.END);
-        head.setPadding(0, dp(2), 0, 0);
-        card.addView(head, matchWrap());
-        return card;
-    }
 
-    private String dueUpNames(LiveGame game) {
-        if (game == null || game.dueUp == null || game.dueUp.isEmpty()) return "";
-        StringBuilder names = new StringBuilder();
-        for (int i = 0; i < Math.min(3, game.dueUp.size()); i++) {
-            if (names.length() > 0) names.append(" · ");
-            names.append(game.dueUp.get(i).name);
-        }
-        return names.toString();
-    }
 
     // v328: between-innings card — the next 3 batters due up, each with portrait, name, today's line.
     private View betweenInningsCard(LiveGame game, int accent) {
@@ -21777,46 +20120,7 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         return subj.isEmpty() ? base : base + "#" + subj;
     }
 
-    private int gameContextCardWidth(GameContextCard c) {
-        // v416 TEST: force a single uniform width for every card. If the flashing stops, the cause is
-        // confirmed to be the variable-width reflow at the wrap boundary (cycleW changing by different
-        // amounts as cards of different sizes enter/leave). This is a diagnostic — if confirmed, the
-        // real fix keeps variety via a stable absolute-position track instead of modulo wrapping.
-        return dp(168);
-    }
 
-    private int gameContextCardWidthVariable(GameContextCard c) {
-        if (c == null) return dp(120);
-        // v398: measure the actual rendered widths so each card uses only the space it needs,
-        // giving a natural variety of sizes instead of a wide uniform floor.
-        Paint pEb = new Paint(Paint.ANTI_ALIAS_FLAG);
-        pEb.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        pEb.setTextSize(7 * getResources().getDisplayMetrics().scaledDensity);
-        pEb.setLetterSpacing(0.18f);
-        Paint pHead = new Paint(Paint.ANTI_ALIAS_FLAG);
-        pHead.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        pHead.setTextSize(12 * getResources().getDisplayMetrics().scaledDensity);
-        Paint pSub = new Paint(Paint.ANTI_ALIAS_FLAG);
-        pSub.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        pSub.setTextSize(8 * getResources().getDisplayMetrics().scaledDensity);
-
-        float ebW = pEb.measureText(safe(c.eyebrow));
-        float headW = pHead.measureText(safe(c.headline));
-        // sublines wrap to two lines, so use roughly half the sub width as the contribution
-        String sub = safe(c.subline);
-        float subW = pSub.measureText(sub);
-        float subContribution = subW > dp(150) ? subW * 0.6f : subW;
-
-        float contentW = Math.max(ebW, Math.max(headW, subContribution));
-        int w = (int) contentW + dp(24); // padding both sides
-        // v414: quantize the width to a coarse bucket (~dp(16)) so a small text change (e.g. a stat
-        // value gaining a digit or a percent ticking up) doesn't change the card's width and reflow
-        // the whole strip — that reflow was the per-pitch position "jump". Stable buckets = stable layout.
-        int bucket = dp(16);
-        w = ((w + bucket - 1) / bucket) * bucket;
-        // compact floor, generous-but-bounded ceiling; variety lives in between
-        return Math.max(dp(96), Math.min(dp(224), w));
-    }
 
     // v397: rotation epoch — advances which discovery cards are visible over time so the strip
     // keeps changing even when the game state is momentarily static.
@@ -23429,21 +21733,7 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         return ab == null ? "" : safe(ab.pitcher);
     }
 
-    private String currentBatterLine(LiveGame game, LiveAtBat ab) {
-        if (game == null) return "";
-        int id = game.sitBatterId > 0 ? game.sitBatterId : (ab == null ? 0 : ab.batterId);
-        if (id <= 0 || game.batterGameLines == null) return "";
-        String line = game.batterGameLines.get(id);
-        return line == null ? "" : line;
-    }
 
-    private String currentPitcherLine(LiveGame game, LiveAtBat ab) {
-        if (game == null) return "";
-        int id = game.sitPitcherId > 0 ? game.sitPitcherId : (ab == null ? 0 : ab.pitcherId);
-        if (id <= 0 || game.pitcherGameLines == null) return "";
-        String line = game.pitcherGameLines.get(id);
-        return line == null ? "" : line;
-    }
 
     private LivePitch latestPitchForAtBat(LiveAtBat ab) {
         if (ab == null || ab.pitches == null || ab.pitches.isEmpty()) return null;
@@ -23461,21 +21751,6 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         return count;
     }
 
-    private int currentHalfTraffic(LiveGame game, LiveAtBat ab) {
-        if (game == null || game.liveFeed == null || game.liveFeed.atBats == null) return runnerCount(game);
-        int inning = game.sitInning > 0 ? game.sitInning : (ab == null ? 0 : ab.inning);
-        boolean top = !battingTeamIsHome(game, ab);
-        int traffic = runnerCount(game);
-        for (LiveAtBat x : game.liveFeed.atBats) {
-            if (x == null || x.inning != inning || x.topHalf != top) continue;
-            String r = safe(x.result).toLowerCase(Locale.US);
-            if (r.contains("single") || r.contains("double") || r.contains("triple") || r.contains("walk")
-                    || r.contains("hit by pitch") || r.contains("fielder") || r.contains("error")) {
-                traffic++;
-            }
-        }
-        return traffic;
-    }
 
     // v398: league-average wOBA delta for a ball-strike count (relative to overall ~.320). Positive
     // favors the hitter. Values are the well-established count-leverage tendencies.
@@ -23543,29 +21818,6 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         return Math.max(1, seen);
     }
 
-    // Most-used pitch type for a pitcher this game (short label like "Slider").
-    private String mostUsedPitchThisGame(LiveGame game, int pitcherId) {
-        if (game == null || game.liveFeed == null || game.liveFeed.atBats == null || pitcherId <= 0) return "";
-        java.util.HashMap<String, Integer> counts = new java.util.HashMap<>();
-        int total = 0;
-        for (LiveAtBat x : game.liveFeed.atBats) {
-            if (x == null || x.pitcherId != pitcherId || x.pitches == null) continue;
-            for (LivePitch lp : x.pitches) {
-                String t = pitchTypeShort(lp.typeCode, lp.typeName);
-                if (t.isEmpty()) continue;
-                counts.merge(t, 1, Integer::sum);
-                total++;
-            }
-        }
-        if (total < 8) return ""; // not enough sample to characterize a lean
-        String best = ""; int bestN = 0;
-        for (java.util.Map.Entry<String, Integer> e : counts.entrySet()) {
-            if (e.getValue() > bestN) { bestN = e.getValue(); best = e.getKey(); }
-        }
-        if (best.isEmpty() || total == 0) return "";
-        int pct = Math.round(bestN * 100f / total);
-        return best + " " + pct + "%";
-    }
 
     // v426: per-pitch-type breakdown for a pitcher THIS GAME, computed from the live feed. Everything
     // here is real, observed data from the current start — usage, swings, whiffs, called strikes, and
@@ -23703,40 +21955,6 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         return safe(game.wpDescriptions.get(i));
     }
 
-    // One Game Context card: eyebrow + insight + "why it matters", tinted by an accent.
-    private View insightCard(String eyebrow, String headline, String subline, int accent) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(10), dp(8), dp(10), dp(8));
-        card.setMinimumHeight(dp(104));
-        card.setClipChildren(true);
-        card.setClipToPadding(true);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setBackground(roundedGradientStroke(new int[] {
-                Color.argb(46, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                Color.argb(14, Color.red(accent), Color.green(accent), Color.blue(accent))
-        }, 14, Color.argb(112, Color.red(accent), Color.green(accent), Color.blue(accent)), 1));
-        TextView eb = text(eyebrow, 7, accent, true);
-        eb.setSingleLine(true);
-        eb.setIncludeFontPadding(false);
-        eb.setLetterSpacing(0.18f);
-        card.addView(eb, matchWrap());
-        TextView hl = text(safe(headline), 12, INK, true);
-        hl.setSingleLine(true);
-        hl.setIncludeFontPadding(false);
-        hl.setEllipsize(TextUtils.TruncateAt.END);
-        hl.setPadding(0, dp(6), 0, 0);
-        card.addView(hl, matchWrap());
-        TextView sl = text(safe(subline), 8, INK_DIM, true);
-        sl.setSingleLine(false);
-        sl.setMaxLines(2);
-        sl.setIncludeFontPadding(false);
-        sl.setLineSpacing(0f, 1.0f);
-        sl.setEllipsize(TextUtils.TruncateAt.END);
-        sl.setPadding(0, dp(6), 0, 0);
-        card.addView(sl, matchWrap());
-        return card;
-    }
 
     private TextView resultMetricPill(String value, int accent, boolean emphasis) {
         TextView pill = text(value, 8, emphasis ? INK : INK_SOFT, true);
@@ -25190,23 +23408,6 @@ private View liveGameCard(LiveGame game, int slateIndex, boolean favorite) {
         return card;
     }
 
-    // Returns a short label for the single largest win-probability swing, e.g.
-    // "Biggest swing (3rd): Tatis homers" — or null if nothing notable.
-    private String biggestSwingDescription(LiveGame game) {
-        if (game == null || game.wpSwings == null || game.wpSwings.isEmpty()) return null;
-        int best = -1; float bestVal = 14.9f; // require >= ~15% to be "big"
-        for (int i = 0; i < game.wpSwings.size(); i++) {
-            if (game.wpSwings.get(i) > bestVal) { bestVal = game.wpSwings.get(i); best = i; }
-        }
-        if (best < 0) return null;
-        String desc = best < game.wpDescriptions.size() ? game.wpDescriptions.get(best) : "";
-        if (desc == null || desc.isEmpty()) return null;
-        int inning = best < game.wpInnings.size() ? game.wpInnings.get(best) : -1;
-        String inningStr = inning > 0 ? ordinal(inning) + " · " : "";
-        // v254: the caption wraps freely now, so only trim pathologically long descriptions.
-        if (desc.length() > 200) desc = desc.substring(0, 199).trim() + "…";
-        return "Biggest swing (" + inningStr + "+" + Math.round(bestVal) + "%): " + desc;
-    }
 
     private String ordinal(int n) {
         if (n <= 0) return String.valueOf(n);
@@ -25531,44 +23732,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
 }
 
 
-    private LinearLayout liveTeamColumn(String abbr, String name, String pitcher, String score, int color, int gravity) {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setGravity(gravity == Gravity.RIGHT ? Gravity.RIGHT : Gravity.LEFT);
-
-        TextView top = text((safe(abbr).isEmpty() ? initials(name) : abbr).toUpperCase(Locale.US) + (safe(score).isEmpty() ? "" : "  " + score), 16, Color.WHITE, true);
-        top.setGravity(gravity);
-        top.setFontFeatureSettings("'tnum' 1");
-        top.setShadowLayer(dp(2), 0, dp(1), Color.argb(170, 0, 0, 0));
-        col.addView(top, matchWrap());
-
-        View accent = new View(this);
-        GradientDrawable accentBg = new GradientDrawable();
-        accentBg.setColor(Color.argb(214, Color.red(color), Color.green(color), Color.blue(color)));
-        accentBg.setCornerRadius(dp(999));
-        accent.setBackground(accentBg);
-        LinearLayout.LayoutParams accentLp = new LinearLayout.LayoutParams(dp(24), dp(2));
-        accentLp.topMargin = dp(2);
-        if (gravity == Gravity.RIGHT) accentLp.gravity = Gravity.RIGHT;
-        col.addView(accent, accentLp);
-
-        TextView full = text(safe(name), 9, Color.argb(242, 255, 255, 255), true);
-        full.setGravity(gravity);
-        full.setSingleLine(true);
-        full.setEllipsize(TextUtils.TruncateAt.END);
-        full.setPadding(0, dp(3), 0, 0);
-        full.setShadowLayer(dp(1.5f), 0, dp(1), Color.argb(150, 0, 0, 0));
-        col.addView(full, matchWrap());
-
-        TextView pit = text(safe(pitcher).isEmpty() ? "Pitcher TBD" : lastNameOnly(pitcher), 9, Color.argb(206, 236, 242, 248), false);
-        pit.setGravity(gravity);
-        pit.setSingleLine(true);
-        pit.setEllipsize(TextUtils.TruncateAt.END);
-        pit.setPadding(0, dp(1), 0, 0);
-        pit.setShadowLayer(dp(1.5f), 0, dp(1), Color.argb(140, 0, 0, 0));
-        col.addView(pit, matchWrap());
-        return col;
-    }
 
     private int[] guardedDuelGradient(TeamPalette awayPalette, TeamPalette homePalette, boolean featured) {
         int dark = Color.rgb(5, 9, 17);
@@ -25857,96 +24020,11 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         updateBottomNavSelection();
     }
 
-    private String focusPanelName() {
-        if ("prob".equals(gameHubLiveSub)) return "Win Prob";
-        if ("box".equals(gameHubLiveSub)) return "Box";
-        return "Tracker";
-    }
 
-    private TextView focusPanelChip(String label, String key) {
-        boolean active = key.equals(gameHubLiveSub);
-        TextView t = text(label, 8, active ? Color.rgb(8, 13, 22) : INK_SOFT, true);
-        t.setGravity(Gravity.CENTER);
-        t.setSingleLine(true);
-        t.setPadding(dp(6), dp(4), dp(6), dp(4));
-        if (active) {
-            t.setBackground(roundedStroke(Color.rgb(214, 226, 240), Color.argb(0, 0, 0, 0), 999, 0));
-        } else {
-            t.setBackground(roundedStroke(Color.argb(20, 255, 255, 255), Color.argb(42, 255, 255, 255), 999, 1));
-            t.setForeground(ripple(true));
-            t.setClickable(true);
-            t.setOnClickListener(v -> {
-                gameHubLiveSub = key;
-                if (!"tracker".equals(key)) stopLiveTrackerPolling();
-                renderLiveFocusMode(activeLiveGameMenu);
-            });
-        }
-        return t;
-    }
 
-    private View focusTopBar(LiveGame game) {
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        top.setPadding(dp(8), dp(4), dp(8), dp(4));
 
-        TextView exit = text("× Exit", 10, INK, true);
-        exit.setGravity(Gravity.CENTER);
-        exit.setSingleLine(true);
-        exit.setPadding(dp(9), dp(5), dp(9), dp(5));
-        exit.setBackground(roundedStroke(Color.argb(34, 255, 255, 255), Color.argb(70, 255, 255, 255), 999, 1));
-        exit.setForeground(ripple(true));
-        exit.setClickable(true);
-        exit.setOnClickListener(v -> exitLiveFocusMode());
-        top.addView(exit, new LinearLayout.LayoutParams(-2, -2));
 
-        Space sp = new Space(this);
-        top.addView(sp, new LinearLayout.LayoutParams(0, dp(1), 1));
 
-        LinearLayout chips = new LinearLayout(this);
-        chips.setOrientation(LinearLayout.HORIZONTAL);
-        chips.setGravity(Gravity.CENTER);
-        chips.setPadding(dp(3), dp(3), dp(3), dp(3));
-        chips.setBackground(roundedStroke(Color.argb(130, 6, 11, 20), Color.argb(48, 255, 255, 255), 999, 1));
-        chips.addView(focusPanelChip("Tracker", "tracker"), new LinearLayout.LayoutParams(-2, -2));
-        LinearLayout.LayoutParams mid = new LinearLayout.LayoutParams(-2, -2); mid.setMargins(dp(4), 0, 0, 0);
-        chips.addView(focusPanelChip("Win Prob", "prob"), mid);
-        LinearLayout.LayoutParams end = new LinearLayout.LayoutParams(-2, -2); end.setMargins(dp(4), 0, 0, 0);
-        chips.addView(focusPanelChip("Box", "box"), end);
-        top.addView(chips, new LinearLayout.LayoutParams(-2, -2));
-
-        Space sp2 = new Space(this);
-        top.addView(sp2, new LinearLayout.LayoutParams(0, dp(1), 1));
-
-        TextView refresh = text("↻", 13, INK, true);
-        refresh.setGravity(Gravity.CENTER);
-        refresh.setPadding(dp(9), dp(5), dp(9), dp(5));
-        refresh.setBackground(roundedStroke(Color.argb(34, 255, 255, 255), Color.argb(70, 255, 255, 255), 999, 1));
-        refresh.setForeground(ripple(true));
-        refresh.setClickable(true);
-        refresh.setOnClickListener(v -> refreshLiveGameMenu(game));
-        top.addView(refresh, new LinearLayout.LayoutParams(-2, -2));
-        return top;
-    }
-
-    private int liveFocusPageIndex() {
-        if ("prob".equals(gameHubLiveSub)) return 1;
-        if ("box".equals(gameHubLiveSub)) return 2;
-        return 0;
-    }
-
-    private String liveFocusSubForIndex(int idx) {
-        if (idx == 1) return "prob";
-        if (idx == 2) return "box";
-        return "tracker";
-    }
-
-    private void updateLiveFocusDots(TextView d0, TextView d1, TextView d2, int idx) {
-        if (d0 == null || d1 == null || d2 == null) return;
-        d0.setTextColor(idx == 0 ? Color.rgb(82, 226, 176) : Color.argb(105, 255, 255, 255));
-        d1.setTextColor(idx == 1 ? Color.rgb(82, 226, 176) : Color.argb(105, 255, 255, 255));
-        d2.setTextColor(idx == 2 ? Color.rgb(82, 226, 176) : Color.argb(105, 255, 255, 255));
-    }
 
     private View focusHeroHeader(LiveGame game, Team away, Team home, TeamPalette awayPalette, TeamPalette homePalette) {
         FrameLayout shell = new FrameLayout(this);
@@ -26846,9 +24924,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         return liveMatchupEdgePreviewCache.get(liveEdgeCacheKey(game, tileKey));
     }
 
-    private boolean liveEdgeLoading(LiveGame game) {
-        return liveMatchupEdgePreviewInFlight.contains(liveEdgeBaseKey(game));
-    }
 
     private String liveTileValue(LiveGame game, LiveMatchupEdgePreview p, String fallback) {
         // v343: the chip is the visual answer (SD EDGE / STL STRONG). Keep the body line as a
@@ -26903,9 +24978,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         return livePreviewMetricsFromKeys(recommendedPitcherLensKeys());
     }
 
-    private ArrayList<Metric> liveHitterPreviewMetrics() {
-        return livePreviewMetrics("ops", "wOBA", "xwOBA", "barrelPct", "hardHitPct", "bbPct", "kPct", "whiffPct");
-    }
 
     private void startLiveMatchupEdgePreviewLoad(LiveGame game) {
         // v343: staged loading. The hub renders immediately with normal descriptors.
@@ -27206,22 +25278,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         return 1d;
     }
 
-    private EdgeContribution topLivePreviewContribution(StatScoreSummary summary, int winner) {
-        if (summary == null || summary.contributions == null) return null;
-        EdgeContribution best = null;
-        for (EdgeContribution ec : summary.contributions) {
-            if (ec == null || ec.winner == 0) continue;
-            if (winner != 0 && ec.winner != winner) continue;
-            if (best == null || ec.share > best.share) best = ec;
-        }
-        if (best == null) {
-            for (EdgeContribution ec : summary.contributions) {
-                if (ec == null) continue;
-                if (best == null || ec.share > best.share) best = ec;
-            }
-        }
-        return best;
-    }
 
     private String livePreviewLensCaption(String mode) {
         String m = safe(mode).toLowerCase(Locale.US);
@@ -27237,27 +25293,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         return "Tap for full breakdown";
     }
 
-    private String livePreviewDriverLabel(String label) {
-        String s = safe(label);
-        if (s.isEmpty()) return "full breakdown";
-        String low = s.toLowerCase(Locale.US);
-        if (low.contains("win %") || low.contains("win pct")) return "team record";
-        if (low.contains("run differential")) return "run differential";
-        if (low.contains("runs/game") || low.contains("r/g")) return "run scoring";
-        if (low.contains("ra/game") || low.contains("runs allowed/game")) return "run prevention";
-        if (low.contains("xwoba allowed") || low.contains("xwoba allowed")) return "expected contact allowed";
-        if (low.contains("xwoba")) return "expected production";
-        if (low.contains("matchup score")) return "matchup fit";
-        if (low.contains("quality score")) return "bullpen quality";
-        if (low.contains("freshness score")) return "bullpen freshness";
-        if (low.contains("barrel")) return "barrel contact";
-        if (low.contains("hard-hit") || low.contains("hard hit")) return "hard contact";
-        if (low.contains("k-bb")) return "K-BB profile";
-        if (low.contains("ops")) return "OPS";
-        if (low.contains("whip")) return "WHIP";
-        if (low.contains("era")) return "ERA";
-        return s.length() > 22 ? s.substring(0, 21).trim() + "…" : s;
-    }
 
     private String livePreviewStrength(int winnerPct) {
         if (winnerPct >= 66) return "strong";
@@ -27299,55 +25334,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         return fallback;
     }
 
-    private View gameMatchupHeroCard(LiveGame game, Team away, Team home, TeamPalette awayPalette, TeamPalette homePalette, String pitchers) {
-        FrameLayout hero = buildLiveLogoDuelShell(away, home, awayPalette, homePalette, 24, true, null);
-        hero.setMinimumHeight(dp(108));
-
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(14), dp(7), dp(14), dp(6));
-        hero.addView(content, new FrameLayout.LayoutParams(-1, -1));
-
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView label = text("GAME MATCHUP HUB", 8, INK, true);
-        label.setLetterSpacing(0.14f);
-        top.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        int sc = statusColor(game);
-        // v246: same rule as the grid — start time only shown pre-game, since it's meaningless
-        // (and confusing) once a game is live or final.
-        String statusText = game.isPregame() && !safe(game.timeLabel()).isEmpty()
-                ? game.statusLabel() + " · " + game.timeLabel()
-                : game.statusLabel();
-        TextView status = text(statusText, 8, sc, true);
-        status.setGravity(Gravity.CENTER);
-        status.setSingleLine(true);
-        status.setEllipsize(TextUtils.TruncateAt.END);
-        status.setPadding(dp(8), dp(3), dp(8), dp(3));
-        status.setBackground(roundedStroke(Color.argb(86, 8, 13, 22), Color.argb(122, Color.red(sc), Color.green(sc), Color.blue(sc)), 13, 1));
-        top.addView(status);
-        content.addView(top, matchWrap());
-
-        String awayAbbr = displayGameAbbr(game.awayTeamId, game.awayName, game.awayAbbr);
-        String homeAbbr = displayGameAbbr(game.homeTeamId, game.homeName, game.homeAbbr);
-        // v246: 24sp dominated the screen whose job is choosing a matchup type. 21sp keeps the
-        // title prominent without overpowering the menu below it.
-        TextView title = text(awayAbbr + "  @  " + homeAbbr, 21, Color.WHITE, true);
-        title.setGravity(Gravity.CENTER);
-        title.setLetterSpacing(0.04f);
-        title.setPadding(0, dp(5), 0, 0);
-        content.addView(title, matchWrap());
-
-        TextView sp = text(pitchers, 11, INK_SOFT, true);
-        sp.setGravity(Gravity.CENTER);
-        sp.setSingleLine(true);
-        sp.setEllipsize(TextUtils.TruncateAt.END);
-        sp.setPadding(0, dp(2), 0, 0);
-        content.addView(sp, matchWrap());
-
-        return hero;
-    }
 
     // v277: compact, score-forward hero for live games — team logos on the outside, big score
     // numbers flanking center, and a center column carrying inning · bases · count · outs.
@@ -27499,17 +25485,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         });
     }
 
-    private TextView gameHeroChip(String label, int accent) {
-        TextView chip = text(label, 8, INK, true);
-        chip.setGravity(Gravity.CENTER);
-        chip.setSingleLine(true);
-        chip.setLetterSpacing(0.08f);
-        chip.setBackground(roundedGradientStroke(new int[] {
-                Color.argb(44, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                Color.argb(20, 255, 255, 255)
-        }, 999, Color.argb(86, Color.red(accent), Color.green(accent), Color.blue(accent)), 1));
-        return chip;
-    }
 
 
     private void addMatchupHubSection(LinearLayout panel, String title, String subtitle) {
@@ -27983,21 +25958,8 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
 
 
 
-    private View bullpenSparkRail(int winnerSide, int awayColor, int homeColor) {
-        return new BullpenSparkRailView(this, winnerSide, awayColor, homeColor);
-    }
 
 
-    private TextView bullpenOverallReadCard(BullpenReport away, BullpenReport home) {
-        TextView read = text(bullpenOverallReadText(away, home), 11, INK, true);
-        read.setGravity(Gravity.CENTER);
-        read.setPadding(dp(10), dp(8), dp(10), dp(8));
-        read.setBackground(roundedStroke(Color.argb(42, 255, 255, 255), Color.argb(50, 255, 255, 255), 18, 1));
-        LinearLayout.LayoutParams lp = matchWrap();
-        lp.setMargins(0, dp(8), 0, dp(4));
-        read.setLayoutParams(lp);
-        return read;
-    }
 
     private String bullpenOverallReadText(BullpenReport away, BullpenReport home) {
         String q = bullpenQualityWinnerLabel(away, home);
@@ -28038,27 +26000,9 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         return 0;
     }
 
-    private String bullpenQualitySentence(BullpenReport away, BullpenReport home) {
-        String w = bullpenQualityWinnerLabel(away, home);
-        if ("Even".equals(w)) return "Bullpen quality is close";
-        return w + " bullpen is better";
-    }
 
-    private String bullpenFreshnessSentence(BullpenReport away, BullpenReport home) {
-        String w = bullpenFreshnessWinnerLabel(away, home);
-        if ("Even".equals(w)) return "Bullpen freshness is close";
-        return w + " bullpen is fresher tonight";
-    }
 
-    private String bullpenQualityHeroValue(BullpenReport r) {
-        if (r == null) return "—";
-        return bullpenFmt(r.era(), 2) + " ERA · " + bullpenFmt(r.kMinusBbPct(), 1) + "% K-BB";
-    }
 
-    private String bullpenFreshnessHeroValue(BullpenReport r) {
-        if (r == null) return "—";
-        return bullpenIpFmt(r.last2NonStarterIp()) + " staff · " + r.b2bArms + " B2B";
-    }
 
 
     private PremiumShareCardView bullpenPremiumShareCardView(BullpenReport away, BullpenReport home, int awayColor, int homeColor) {
@@ -28231,29 +26175,7 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         return false;
     }
 
-    private TextView bullpenWhyCard(BullpenReport away, BullpenReport home) {
-        TextView why = text(bullpenWhyText(away, home), 10, INK, false);
-        why.setGravity(Gravity.CENTER);
-        why.setPadding(dp(10), dp(7), dp(10), dp(7));
-        why.setBackground(roundedStroke(Color.argb(42, 255, 255, 255), Color.argb(44, 255, 255, 255), 16, 1));
-        LinearLayout.LayoutParams lp = matchWrap();
-        lp.setMargins(0, dp(7), 0, dp(2));
-        why.setLayoutParams(lp);
-        return why;
-    }
 
-    private String bullpenWhyText(BullpenReport away, BullpenReport home) {
-        if (away == null || home == null) return "Why: workload and quality are still loading.";
-        String quality = bullpenEdgeWinnerLabel(away, home, 0);
-        String recent = bullpenEdgeWinnerLabel(away, home, 1);
-        String avail = bullpenEdgeWinnerLabel(away, home, 2);
-        String workload = away.last2NonStarterIp() > home.last2NonStarterIp()
-                ? away.abbr + " has heavier recent staff usage"
-                : (home.last2NonStarterIp() > away.last2NonStarterIp()
-                    ? home.abbr + " has heavier recent staff usage"
-                    : "recent staff usage is similar");
-        return "Why: Quality " + quality + " · Recent " + recent + " · Availability " + avail + ". " + workload + ".";
-    }
 
     private LinearLayout bullpenTeamSummaryRow(BullpenReport away, BullpenReport home, int awayColor, int homeColor) {
         LinearLayout row = new LinearLayout(this);
@@ -28293,32 +26215,7 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
 
 
 
-    private LinearLayout bullpenEdgeChipRow(BullpenReport away, BullpenReport home, int awayColor, int homeColor) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER);
-        row.setPadding(0, dp(3), 0, dp(2));
-        row.addView(bullpenSmallChip("Quality: " + bullpenEdgeWinnerLabel(away, home, 0), awayColor, homeColor), new LinearLayout.LayoutParams(0, -2, 1));
-        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, -2, 1);
-        lp2.setMargins(dp(6), 0, dp(6), 0);
-        row.addView(bullpenSmallChip("Freshness: " + bullpenFreshnessWinnerLabel(away, home), awayColor, homeColor), lp2);
-        row.addView(bullpenSmallChip("Quality form: " + bullpenEdgeWinnerLabel(away, home, 1), awayColor, homeColor), new LinearLayout.LayoutParams(0, -2, 1));
-        return row;
-    }
 
-    private TextView bullpenSmallChip(String label, int awayColor, int homeColor) {
-        TextView chip = text(label, 9, INK, true);
-        chip.setGravity(Gravity.CENTER);
-        chip.setSingleLine(true);
-        chip.setEllipsize(TextUtils.TruncateAt.END);
-        chip.setPadding(dp(5), dp(5), dp(5), dp(5));
-        chip.setBackground(roundedGradientStroke(new int[] {
-                Color.argb(54, Color.red(awayColor), Color.green(awayColor), Color.blue(awayColor)),
-                Color.argb(70, 8, 12, 20),
-                Color.argb(54, Color.red(homeColor), Color.green(homeColor), Color.blue(homeColor))
-        }, 16, Color.argb(54, 255, 255, 255), 1));
-        return chip;
-    }
 
     private String bullpenEdgeWinnerLabel(BullpenReport away, BullpenReport home, int mode) {
         double a;
@@ -30326,27 +28223,8 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
 
 
 
-    private String bullpenEdgeLabel(BullpenReport away, BullpenReport home) {
-        String q = bullpenQualityWinnerLabel(away, home);
-        String f = bullpenFreshnessWinnerLabel(away, home);
-        if ("Even".equals(q) && "Even".equals(f)) return "Bullpen edge: Even";
-        if (q.equals(f)) return "Bullpen edge: " + q;
-        if (!"Even".equals(q)) return "Quality edge: " + q + " · Freshness edge: " + f;
-        return "Freshness edge: " + f;
-    }
 
 
-    private double bullpenOverallScore(BullpenReport r) {
-        if (r == null || !r.qualityAvailable()) return Double.NaN;
-        double era = safeMetric(r.era(), 4.50d);
-        double whip = safeMetric(r.whip(), 1.35d);
-        double kbb = safeMetric(r.kMinusBbPct(), 11.0d);
-        double hr9 = safeMetric(r.hr9(), 1.10d);
-        double recentEra = safeMetric(r.recent30Era(), era);
-        double recentKbb = safeMetric(r.recent14KMinusBbPct(), kbb);
-        return 100.0d - (era * 4.5d) - (whip * 7.0d) + (kbb * 0.85d) - (hr9 * 3.0d)
-                - (recentEra * 2.2d) + (recentKbb * 0.55d) - (r.fatiguePenalty() * 2.0d);
-    }
 
     private double safeMetric(double v, double fallback) {
         return Double.isNaN(v) ? fallback : v;
@@ -30567,6 +28445,9 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
     }
 
     private String bullpenSeasonStartDate(int season) {
+        // v471: real Opening Day when known (e.g. a Tokyo series opens earlier than March 20).
+        String start = seasonDate(season, "start");
+        if (start != null && start.length() == 10) return start.substring(5, 7) + "/" + start.substring(8, 10) + "/" + start.substring(0, 4);
         return "03/20/" + Math.max(2015, season);
     }
 
@@ -30756,55 +28637,10 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
 
 
 
-    private void mergeRecentBullpenUsage(BullpenReport report, Team team, int excludeGamePk) {
-        if (report == null || team == null || team.id <= 0) return;
-        try {
-            Date now = new Date();
-            String start = scheduleDate(addDays(now, -6));
-            String end = scheduleDate(now);
-            String url = "https://statsapi.mlb.com/api/v1/schedule?sportId=1&teamId=" + team.id
-                    + "&startDate=" + URLEncoder.encode(start, "UTF-8")
-                    + "&endDate=" + URLEncoder.encode(end, "UTF-8");
-            JSONObject root = new JSONObject(httpGet(url));
-            JSONArray dates = root.optJSONArray("dates");
-            if (dates == null) return;
-            for (int d = 0; d < dates.length(); d++) {
-                JSONObject dateObj = dates.optJSONObject(d);
-                if (dateObj == null) continue;
-                String dateKey = safe(dateObj.optString("date", ""));
-                int daysAgo = daysAgoFromDateKey(dateKey);
-                // v468: cover the full 5-day grid (was 1-3, which silently dropped days 4-5) and don't
-                // exclude yesterday at the date boundary (end now runs through today).
-                if (daysAgo < 1 || daysAgo > 5) continue;
-                JSONArray games = dateObj.optJSONArray("games");
-                if (games == null) continue;
-                for (int i = 0; i < games.length(); i++) {
-                    JSONObject game = games.optJSONObject(i);
-                    if (game == null) continue;
-                    int gamePk = game.optInt("gamePk", 0);
-                    if (gamePk <= 0 || gamePk == excludeGamePk) continue;
-                    JSONObject status = game.optJSONObject("status");
-                    String state = safe(status == null ? "" : status.optString("abstractGameState", "")).toLowerCase(Locale.US);
-                    String detail = safe(status == null ? "" : status.optString("detailedState", "")).toLowerCase(Locale.US);
-                    if (!(state.contains("final") || detail.contains("final") || detail.contains("completed"))) continue;
-                    mergeBullpenUsageFromBoxscore(report, team, gamePk, dateKey, daysAgo);
-                }
-            }
-        } catch (Exception ignored) {}
-    }
 
 
 
 
-    private void mergeBullpenUsageFromBoxscore(BullpenReport report, Team team, int gamePk, String dateKey, int daysAgo) {
-        // v200: routes through the same cached per-(game, team) appearance records as the main
-        // appearance path, so the recent-usage fallback also skips re-fetching boxscores.
-        if (report == null) return;
-        for (BullpenAppearanceRecord r : bullpenAppearancesForGame(team, gamePk, dateKey)) {
-            report.addAppearance(r.dateKey, daysAgo, r.pitcherId, r.pitcherName,
-                    r.ip, r.pitches, r.er, r.hits, r.walks, r.k, r.bf, r.hr, r.runs, r.bulk, r.longRelief);
-        }
-    }
 
 
 
@@ -30850,9 +28686,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         cal.set(Calendar.MILLISECOND, 0);
     }
 
-    private double valueOrZero(Double v) {
-        return v == null || Double.isNaN(v) ? 0.0d : v;
-    }
 
 
 
@@ -31977,31 +29810,7 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         return out;
     }
 
-    // ── Recent players ───────────────────────────────────────────────────────────────────────────
 
-    private static final int MAX_RECENTS = 5;
-    private static final String PREFS_RECENTS = "statcast_recents_v28";
-
-    private void saveToRecents(Player p) {
-        if (p == null) return;
-        SharedPreferences prefs = getSharedPreferences(PREFS_RECENTS, MODE_PRIVATE);
-        // Load existing as ordered list
-        ArrayList<String> ids = new ArrayList<>();
-        ArrayList<String> names = new ArrayList<>();
-        for (int i = 0; i < MAX_RECENTS; i++) {
-            String id = prefs.getString("rid_" + i, null);
-            String name = prefs.getString("rname_" + i, null);
-            if (id != null && !String.valueOf(p.id).equals(id)) { ids.add(id); names.add(name); }
-        }
-        ids.add(0, String.valueOf(p.id));
-        names.add(0, p.fullName);
-        SharedPreferences.Editor ed = prefs.edit();
-        for (int i = 0; i < Math.min(MAX_RECENTS, ids.size()); i++) {
-            ed.putString("rid_" + i, ids.get(i));
-            ed.putString("rname_" + i, names.get(i));
-        }
-        ed.apply();
-    }
 
     private void rebuildHomeFavorites() {
         if (homeFavoritesBox == null) return;
@@ -32093,68 +29902,11 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         if (t == null) return;
         teamMode = true;
         selectedTeam = t;
-        if (teamSpinner != null) {
-            int idx = allTeams.indexOf(t);
-            if (idx >= 0) teamSpinner.setSelection(idx);
-        }
         constrainSelectedMetricsToPlayerRole("both", true);
         renderSelectionPreview();
         openProfileForCurrentSelection();
     }
 
-    private void rebuildRecentsBox() {
-        if (recentsBox == null || allPlayers.isEmpty()) return;
-        SharedPreferences prefs = getSharedPreferences(PREFS_RECENTS, MODE_PRIVATE);
-        ArrayList<Player> recents = new ArrayList<>();
-        for (int i = 0; i < MAX_RECENTS; i++) {
-            String idStr = prefs.getString("rid_" + i, null);
-            if (idStr == null) break;
-            try {
-                int id = Integer.parseInt(idStr);
-                Player p = playerById(id);
-                if (p != null) recents.add(p);
-            } catch (Exception ignored) {}
-        }
-        recentsBox.removeAllViews();
-        if (recents.isEmpty()) { recentsBox.setVisibility(View.GONE); return; }
-        recentsBox.setVisibility(View.VISIBLE);
-        recentsBox.setOrientation(LinearLayout.VERTICAL);
-
-        TextView recentLabel = text("Recent", 10, MUTED, true);
-        recentLabel.setLetterSpacing(0.10f);
-        recentLabel.setPadding(dp(2), 0, 0, dp(4));
-        recentsBox.addView(recentLabel);
-
-        LinearLayout chipRow = new LinearLayout(this);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (Player p : recents) {
-            Button chip = new Button(this);
-            chip.setText(p.fullName.split(" ").length > 1 ? p.fullName.split(" ")[p.fullName.split(" ").length - 1] : p.fullName);
-            chip.setAllCaps(false);
-            chip.setTextSize(12);
-            chip.setTypeface(Typeface.DEFAULT_BOLD);
-            chip.setTextColor(NAVY);
-            chip.setMinHeight(0); chip.setMinWidth(0);
-            chip.setPadding(dp(10), dp(6), dp(10), dp(6));
-            chip.setBackground(roundedStroke(isDark ? Color.rgb(26, 38, 62) : Color.WHITE, isDark ? TEAL_DARK : LINE, 16, 1));
-            chip.setForeground(ripple(isDark));
-            chip.setContentDescription("Recent: " + p.fullName);
-            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(-2, -2);
-            chipLp.setMargins(0, 0, dp(7), 0);
-            chip.setOnClickListener(v -> {
-                selectedPlayer = p;
-                searchInput.setText("");
-                searchInput.clearFocus();
-                suggestionsList.setVisibility(View.GONE);
-                applySmartDefaultForSelection(p);
-                renderSelectionPreview();
-                hideKeyboard();
-                refreshAfterPrimarySelection();
-            });
-            chipRow.addView(chip, chipLp);
-        }
-        recentsBox.addView(chipRow, matchWrap());
-    }
 
     // ── Metric glossary ──────────────────────────────────────────────────────────────────────────
 
@@ -33329,7 +31081,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         double bbPct() { return seasonBf > 0.0d ? seasonWalks * 100.0d / seasonBf : Double.NaN; }
         double kMinusBbPct() { double k = kPct(); double bb = bbPct(); return Double.isNaN(k) || Double.isNaN(bb) ? Double.NaN : k - bb; }
         double hr9() { return seasonIp > 0.0d ? seasonHr * 9.0d / seasonIp : Double.NaN; }
-        double ra9() { return seasonIp > 0.0d ? seasonRuns * 9.0d / seasonIp : Double.NaN; }
         double recent30Era() { return recent30Ip > 0.0d ? recent30Er * 9.0d / recent30Ip : Double.NaN; }
         double recent14KMinusBbPct() { return recent14Bf <= 0.0d ? Double.NaN : (recent14K - recent14Walks) * 100.0d / recent14Bf; }
 
@@ -33359,13 +31110,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
             return "Rested";
         }
 
-        String edgeReason() {
-            String fatigue = fatigueLabel();
-            if ("Rested".equals(fatigue) && qualityAvailable()) return "quality + rested";
-            if ("Heavy".equals(fatigue)) return "quality despite usage";
-            if (bulkAppearances > 0 || longReliefAppearances > 0) return "quality edge";
-            return qualityAvailable() ? "quality edge" : "usage edge";
-        }
     }
 
     static class BullpenArmUsage {
@@ -33384,7 +31128,6 @@ private LinearLayout liveScoreColumn(String abbr, String pitcher, String score, 
         }
         int totalPitches(int first, int last) { int t = 0; for (int d = first; d <= last && d < pitchesByAgo.length; d++) t += pitchesByAgo[d]; return t; }
         int usedDays(int first, int last) { int n = 0; for (int d = first; d <= last && d < pitchesByAgo.length; d++) if (pitchesByAgo[d] > 0) n++; return n; }
-        double totalIp(int first, int last) { double t = 0.0d; for (int d = first; d <= last && d < ipByAgo.length; d++) t += ipByAgo[d]; return t; }
         boolean b2b() { return pitchesByAgo[1] > 0 && pitchesByAgo[2] > 0; }
         int lastPitchedDaysAgo() {
             for (int d = 1; d < pitchesByAgo.length; d++) if (pitchesByAgo[d] > 0) return d;
