@@ -1,0 +1,41 @@
+# Gradle
+.gradle/
+build/
+/app/build/
+.kotlin/
+
+# Machine-specific (Android SDK path)
+local.properties
+
+# Android Studio / IntelliJ: per-user and cache files
+*.iml
+.idea/caches/
+.idea/libraries/
+.idea/workspace.xml
+.idea/tasks.xml
+.idea/usage.statistics.xml
+.idea/shelf/
+.idea/navEditor.xml
+.idea/assetWizardSettings.xml
+.idea/deploymentTargetSelector.xml
+.idea/deploymentTargetDropDown.xml
+.idea/claudeCodeTabState.xml
+.idea/androidTestResultsUserPreferences.xml
+.idea/other.xml
+
+# Build outputs and signing
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+captures/
+.externalNativeBuild/
+.cxx/
+
+# OS
+.DS_Store
+
+# Claude Code per-user settings
+.claude/settings.local.json
