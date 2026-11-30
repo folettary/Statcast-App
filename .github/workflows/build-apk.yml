@@ -14,28 +14,28 @@ jobs:
       - name: Check out repo
         uses: actions/checkout@v4
 
+      # Gradle 9.6 needs JDK 17+ to start. The Gradle daemon itself runs on the
+      # JetBrains JDK 25 set in gradle/gradle-daemon-jvm.properties, which
+      # Gradle downloads automatically through the foojay toolchain resolver.
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '25'
 
+      # No gradle-version here: the build uses the repo's Gradle wrapper
+      # (gradle/wrapper/gradle-wrapper.properties), so CI matches local builds.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.10.2
 
       - name: Build debug APK
         run: |
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            ./gradlew :app:assembleDebug
-          else
-            gradle :app:assembleDebug
-          fi
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: statcast-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: StatcastCompare-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -8,7 +8,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build and run
 
+There's no system Java on this Mac. Run Gradle from a terminal with Android Studio's bundled JDK:
+
 ```bash
+export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ./gradlew :app:assembleDebug        # APK -> app/build/outputs/apk/debug/app-debug.apk
 ./gradlew :app:installDebug         # install on the running emulator / connected device
 adb shell am start -n com.folettary.statcastcompare/.MainActivity
@@ -19,11 +22,11 @@ adb logcat --pid=$(adb shell pidof com.folettary.statcastcompare)   # app logs /
 - `compileSdk`/`targetSdk` 35, `minSdk` 24. The release build has R8 minify on (`app/proguard-rules.pro`).
 - There are **no tests** and no lint setup beyond the default `./gradlew :app:lint`.
 - **No dependencies:** no AndroidX (`android.useAndroidX=false`), no Kotlin. It uses only the plain Android framework, `org.json` and `HttpURLConnection`. Don't add libraries casually.
-- CI: `.github/workflows/build-apk.yml` is a manual (`workflow_dispatch`) debug-APK build. It pins Gradle 8.10.2 and Java 17, which is out of date with the local wrapper (9.6 / JDK 25). `.github/workflows/.github/workflows/build-apk.yml` is an accidental nested copy that GitHub doesn't run.
+- CI: `.github/workflows/build-apk.yml` is a manual (`workflow_dispatch`) debug-APK build. It uses the Gradle wrapper and JDK 25 to match local builds, and uploads the `StatcastCompare-debug-apk` artifact.
 
 ## Architecture
 
-**The entire app is one file:** `app/src/main/java/com/folettary/statcastcompare/MainActivity.java`, about 33.6k lines. The `MainActivity.java` at the repo root is a stale ~1.3k-line early copy that isn't compiled. Never edit it by mistake.
+**The entire app is one file:** `app/src/main/java/com/folettary/statcastcompare/MainActivity.java`, about 33.6k lines.
 
 - **The UI is built entirely in code.** There are no layout XML files, no Fragments and no Compose. `buildUi()` builds a `ScrollView` → `root` `LinearLayout`, and every screen is rebuilt by clearing and re-adding views. Helpers like `text(...)`, `dp(...)` and `matchWrap()` are used everywhere. Custom graphics are inner `View` subclasses that draw on `Canvas` (`ComparisonBarView`, `StrikeZoneView`, `WinProbChartView`, `SparklineView`, `PremiumShareCardView`, and others).
 - **Navigation:** four primary tabs, `TAB_HOME`, `TAB_MATCHUP`, `TAB_PROFILE` and `TAB_RANKINGS`, switched by `setPrimaryTab()`. Dialogs, inline selectors and "live focus mode" sit on top of these. `onBackPressed()` unwinds them in priority order.
